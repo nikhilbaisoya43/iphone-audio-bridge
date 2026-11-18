@@ -12,6 +12,9 @@ fi
 # Make coreaudiod load the new driver now (no reboot needed).
 launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod || true
 
+# Quit an already-running helper so the NEW binary starts (open -a would just focus the old one).
+pkill -x MacAudioBridge 2>/dev/null && sleep 1 || true
+
 # Start the menu bar helper for the logged-in user (not root / loginwindow).
 if [ -d "$APP" ]; then
     user=$(stat -f%Su /dev/console 2>/dev/null)
