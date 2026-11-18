@@ -22,6 +22,7 @@ public enum PacketType: UInt8 {
     case pong = 5    // payload: empty; ts echoed from ping
     case bye = 6
     case mode = 7   // payload: u8 profile (0 = call, 1 = music) + u16 BE jitter target in ms
+                    //          + u8 flags (bit0 = micNeeded). 3-byte payloads come from older Macs.
 }
 
 public enum PacketFlags {
@@ -71,8 +72,8 @@ public struct Packet: Equatable {
     public static func ping(ts: UInt32) -> Packet { Packet(type: .ping, ts: ts) }
     public static func pong(ts: UInt32) -> Packet { Packet(type: .pong, ts: ts) }
     public static let bye = Packet(type: .bye)
-    public static func mode(profile: UInt8, bufferMs: Int) -> Packet {
-        var p = Data([profile]); p.appendBE(UInt16(clamping: bufferMs))
+    public static func mode(profile: UInt8, bufferMs: Int, micNeeded: Bool) -> Packet {
+        var p = Data([profile]); p.appendBE(UInt16(clamping: bufferMs)); p.append(micNeeded ? 0x01 : 0x00)
         return Packet(type: .mode, payload: p)
     }
 
@@ -90,6 +91,11 @@ public struct Packet: Equatable {
         guard type == .mode, payload.count >= 3 else { return nil }
         let b = [UInt8](payload.prefix(3))
         return Int(UInt16(b[1]) << 8 | UInt16(b[2]))
+    }
+    /// nil when the payload has no flags byte (3-byte mode from an older Mac).
+    public var modeMicNeeded: Bool? {
+        guard type == .mode, payload.count >= 4 else { return nil }
+        return [UInt8](payload.prefix(4))[3] & 0x01 != 0
     }
 }
 

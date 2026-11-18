@@ -15,6 +15,7 @@ final class Session {
     private var ended = false                        // guarded by q
     private var encoder: OpusEncoder?
     private var decoder: OpusDecoder?
+    private var profile: LatencyProfile = .music   // guarded by q
     private let jitter = JitterBuffer(targetDepth: 3, maxDepth: 10)
     private var seq: UInt16 = 0
     private var lastRx: UInt32 = 0
@@ -32,8 +33,9 @@ final class Session {
         scratch.deallocate()
     }
 
-    /// Sets up codecs and the tick timer, then brings up the driver (conn=1 + IOProc) and sends hello and the mode.
-    func start(profile: LatencyProfile) -> Bool {
+    /// Sets up codecs and the tick timer, then shows the public device (conn=1) and sends hello and the mode.
+    /// The loopback IOProc is started by DeviceIO only while the public device is in use.
+    func start(profile: LatencyProfile, micNeeded: Bool) -> Bool {
         let enc = OpusEncoder(channels: IAB.speakerChannels, bitRate: profile.bitRate)   // nil -> PCM16 fallback
         let dec = OpusDecoder(channels: IAB.micChannels)       // nil -> incoming Opus packets are dropped
         deviceIO.speakerRing.clear()
@@ -41,6 +43,7 @@ final class Session {
         q.sync {
             encoder = enc
             decoder = dec
+            self.profile = profile
             lastRx = iabNowMs()
             lastPing = 0
             pingTs = nil
@@ -50,9 +53,8 @@ final class Session {
             timer = t
             t.resume()
         }
-        let ok = deviceIO.setConn(true) && deviceIO.startIO()
+        let ok = deviceIO.setConn(true)
         guard ok else {
-            deviceIO.stopIO()
             deviceIO.setConn(false)
             q.sync {
                 timer?.cancel()
@@ -61,20 +63,23 @@ final class Session {
             }
             return false
         }
+        deviceIO.beginSession()
         transport.send(.hello(name: Host.current().localizedName ?? "Mac"))
-        transport.send(.mode(profile: profile.rawValue, bufferMs: profile.bufferMs))
+        transport.send(.mode(profile: profile.rawValue, bufferMs: profile.bufferMs, micNeeded: micNeeded))
         return true
     }
 
-    /// Switches profile mid-session: new Opus bitrate and the phone's jitter target.
-    func setProfile(_ p: LatencyProfile) {
+    /// Sends the profile (Opus bitrate and the phone's jitter target) and whether the phone mic is needed.
+    /// Called when either changes.
+    func setMode(_ p: LatencyProfile, micNeeded: Bool) {
         q.async { [self] in
             guard !self.stopped else { return }
             // A fresh encoder guarantees the new bitrate (AVAudioConverter may ignore a mid-stream change).
-            if self.encoder != nil, let fresh = OpusEncoder(channels: IAB.speakerChannels, bitRate: p.bitRate) {
+            if p != self.profile, self.encoder != nil, let fresh = OpusEncoder(channels: IAB.speakerChannels, bitRate: p.bitRate) {
                 self.encoder = fresh
             }
-            self.transport.send(.mode(profile: p.rawValue, bufferMs: p.bufferMs))
+            self.profile = p
+            self.transport.send(.mode(profile: p.rawValue, bufferMs: p.bufferMs, micNeeded: micNeeded))
         }
     }
 
@@ -92,7 +97,7 @@ final class Session {
             return true
         }
         guard first else { return }
-        deviceIO.stopIO()
+        deviceIO.endSession()
         deviceIO.setConn(false)
         deviceIO.speakerRing.clear()
         deviceIO.micRing.clear()

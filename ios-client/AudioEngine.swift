@@ -1,12 +1,45 @@
-// AVAudioSession + AVAudioEngine: Mac audio plays out of the phone (source node), phone mic is sent to the Mac (tap).
+// AVAudioSession + AVAudioEngine: Mac audio plays out of the phone (source node).
+// The phone mic is captured only while the Mac needs it (setMicEnabled): then the session is
+// .playAndRecord with an input tap. Otherwise the session is .playback and engine.inputNode is never
+// touched, so iOS shows no recording indicator.
 // All methods must be called on the main thread. The render block and mic tap touch only rings and raw pointers.
 import AVFoundation
 import Combine
 import Foundation
+import UIKit
+import UserNotifications
 
 enum AudioError: Error {
     case format
     case noInput
+}
+
+/// Local notification shown when the Mac wants the mic but iOS will not start recording yet.
+enum MicNotifier {
+    private static let id = "mic-waiting"
+    private static var askedOnce = false
+
+    /// Asks for alert/sound permission the first time a session starts (iOS prompts only once anyway).
+    static func requestAuthorizationOnce() {
+        guard !askedOnce else { return }
+        askedOnce = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    static func post() {
+        let content = UNMutableNotificationContent()
+        content.title = "Mac wants your iPhone mic"
+        content.body = "Unlock your iPhone to use it."
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { _ in }
+    }
+
+    static func clear() {
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [id])
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+    }
 }
 
 final class AudioEngine: ObservableObject {
@@ -19,14 +52,19 @@ final class AudioEngine: ObservableObject {
     @Published private(set) var lastError: String?
     /// Call mode = .voiceChat + voice processing (AEC/noise suppression, phone-call quality).
     /// Off (default) = .default mode, no processing, full-band stereo. Persisted.
+    /// Applies while the mic is on.
     @Published private(set) var callMode: Bool = UserDefaults.standard.bool(forKey: "callMode")
+    /// The mic is capturing (record configuration running).
+    @Published private(set) var micOn = false
+    /// The Mac wants the mic but iOS will not start recording yet (app not active, or start failed).
+    @Published private(set) var micPending = false
 
-    /// Main thread. Restarts audio with the new mode if it is running.
+    /// Main thread. Restarts the mic configuration if it is running.
     func setCallMode(_ on: Bool) {
         guard on != callMode else { return }
         callMode = on
         UserDefaults.standard.set(on, forKey: "callMode")
-        if wantRunning { startWithRetry(attempt: 0) }
+        if wantRunning && micOn { startWithRetry(attempt: 0) }
     }
 
     /// Playback gain 0...1. Stored behind a raw pointer so the render block reads it without ARC or locks.
@@ -40,8 +78,12 @@ final class AudioEngine: ObservableObject {
     private let scratch: UnsafeMutablePointer<Float>
     private let avSession = AVAudioSession.sharedInstance()
     private var engine = AVAudioEngine()
+    /// True when the current engine's inputNode was touched (voice processing or tap). Only then
+    /// is inputNode used when the engine is discarded.
+    private var engineTouchedInput = false
     private var source: AVAudioSourceNode?
     private var wantRunning = false
+    private var micWanted = false       // the Mac wants the mic (setMicEnabled)
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -59,53 +101,105 @@ final class AudioEngine: ObservableObject {
         scratch.deallocate()
     }
 
-    /// Configures the session and starts the engine. Errors are published in `lastError`.
-    /// Asks for mic permission first; without a mic, Mac audio still plays (speaker only).
+    /// Starts playback-only. The mic stays off until setMicEnabled(true).
     func start() {
         wantRunning = true
+        micWanted = false
         lastError = nil
+        MicNotifier.requestAuthorizationOnce()
+        startWithRetry(attempt: 0)
+    }
+
+    /// Main thread. true: capture the mic as soon as iOS allows it (permission, app active).
+    /// false: back to playback-only. Playback keeps running in both cases.
+    func setMicEnabled(_ on: Bool) {
+        micWanted = on
+        guard wantRunning else { return }
+        if !on {
+            setPending(false)
+            if micOn { startWithRetry(attempt: 0) }
+            return
+        }
+        guard !micOn else { return }
         switch avSession.recordPermission {
         case .granted:
-            micAllowed = true
-            startWithRetry(attempt: 0)
+            if isActive {
+                startWithRetry(attempt: 0)
+            } else {
+                setPending(true)            // iOS will not start recording from the background or lock screen
+                ensurePlayback()
+            }
         case .denied:
-            micAllowed = false
             lastError = "Microphone is off for Mac Audio (Settings > Mac Audio > Microphone). Playing Mac audio only."
-            startWithRetry(attempt: 0)
+            setPending(false)
+            ensurePlayback()
         default:
-            avSession.requestRecordPermission { [weak self] ok in
-                DispatchQueue.main.async {
-                    guard let self = self, self.wantRunning else { return }
-                    self.micAllowed = ok
-                    if !ok { self.lastError = "Microphone permission denied. Playing Mac audio only." }
-                    self.startWithRetry(attempt: 0)
+            if isActive {
+                avSession.requestRecordPermission { [weak self] ok in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.wantRunning, self.micWanted else { return }
+                        if !ok { self.lastError = "Microphone permission denied. Playing Mac audio only." }
+                        self.startWithRetry(attempt: 0)
+                    }
                 }
+            } else {
+                setPending(true)
+                ensurePlayback()
             }
         }
     }
 
-    private var micAllowed = true
+    /// Call when the app becomes active. A mic request that was waiting for an unlocked phone is retried.
+    func appDidBecomeActive() {
+        guard wantRunning, micWanted, micPending else { return }
+        setMicEnabled(true)
+    }
+
+    private var micAllowedNow: Bool {
+        micWanted && avSession.recordPermission == .granted && isActive
+    }
+
+    private var isActive: Bool {
+        UIApplication.shared.applicationState == .active
+    }
+
+    private func ensurePlayback() {
+        if !engine.isRunning { startWithRetry(attempt: 0) }
+    }
+
+    private func setPending(_ on: Bool) {
+        guard on != micPending else { return }
+        micPending = on
+        if on { MicNotifier.post() } else { MicNotifier.clear() }
+    }
+
     private var retryWork: DispatchWorkItem?
 
     /// The mic input often reports 0 Hz for a moment after a route change (earphones in/out,
-    /// cable unplugged). Retry a few times; if the mic still isn't there, run speaker-only and
-    /// keep retrying the mic in the background.
+    /// cable unplugged). Retry a few times; if the mic still isn't there, run playback-only and
+    /// keep retrying the mic while the app is active.
     private func startWithRetry(attempt: Int) {
         retryWork?.cancel()
         guard wantRunning else { return }
+        let mic = micAllowedNow
         do {
-            try buildAndStart(withMic: micAllowed)
-            if micAllowed { lastError = nil }
+            try build(mic: mic)
+            micOn = mic
+            if mic || !micWanted { lastError = nil }
+            setPending(micWanted && !mic && avSession.recordPermission != .denied)
         } catch {
-            if micAllowed && attempt < 5 {
+            if mic && attempt < 5 {
                 schedule(after: 0.4) { [weak self] in self?.startWithRetry(attempt: attempt + 1) }
                 return
             }
             do {
-                try buildAndStart(withMic: false)
-                lastError = micAllowed ? "Mic not available yet (\(error)). Playing Mac audio; retrying mic…" : lastError
-                if micAllowed { schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) } }
+                try build(mic: false)
+                micOn = false
+                setPending(micWanted && avSession.recordPermission != .denied)
+                lastError = micWanted && isActive ? "Mic not available yet (\(error)). Playing Mac audio; retrying mic…" : nil
+                if micWanted && isActive { schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) } }
             } catch {
+                micOn = false
                 lastError = "Audio start failed: \(error)"
                 schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) }
             }
@@ -121,6 +215,9 @@ final class AudioEngine: ObservableObject {
     /// Stops the engine and releases the audio session.
     func stop() {
         wantRunning = false
+        micWanted = false
+        micOn = false
+        setPending(false)
         retryWork?.cancel()
         discardEngine()
         try? avSession.setActive(false, options: [.notifyOthersOnDeactivation])
@@ -128,22 +225,28 @@ final class AudioEngine: ObservableObject {
 
     // MARK: - Build
 
-    private func buildAndStart(withMic: Bool) throws {
-        try avSession.setCategory(.playAndRecord, mode: callMode ? .voiceChat : .default,
-                                  options: [.allowBluetoothA2DP])
+    /// mic = true: .playAndRecord with the input tap. mic = false: .playback, inputNode untouched.
+    private func build(mic: Bool) throws {
+        discardEngine()     // stops the old graph first (removes its tap if it had one)
+        if mic {
+            try avSession.setCategory(.playAndRecord, mode: callMode ? .voiceChat : .default,
+                                      options: [.allowBluetoothA2DP])
+        } else {
+            try avSession.setCategory(.playback, mode: .default, options: [])
+        }
         try avSession.setPreferredSampleRate(IAB.sampleRate)
         // 20 ms IO buffer when voice processing is off (fewer wakeups); keep 10 ms with voice processing.
         try avSession.setPreferredIOBufferDuration(callMode ? 0.01 : 0.02)
         try avSession.setActive(true)
 
-        discardEngine()
         let eng = engine
-        if withMic && callMode {
+        if mic {
+            engineTouchedInput = true
             // Must be set before any node is connected or the engine is started.
-            try eng.inputNode.setVoiceProcessingEnabled(true)
+            if callMode { try eng.inputNode.setVoiceProcessingEnabled(true) }
         }
         try buildPlayback(on: eng)
-        if withMic { try buildMic(on: eng) }
+        if mic { try buildMic(on: eng) }
         try eng.start()
         updateWiredState()
     }
@@ -232,10 +335,13 @@ final class AudioEngine: ObservableObject {
     }
 
     /// Replaces the engine with a fresh instance so notifications from the old one are ignored.
+    /// inputNode is touched only if the old engine used it (tap or voice processing).
     private func discardEngine() {
         let old = engine
+        let touchedInput = engineTouchedInput
         engine = AVAudioEngine()
-        old.inputNode.removeTap(onBus: 0)
+        engineTouchedInput = false
+        if touchedInput { old.inputNode.removeTap(onBus: 0) }
         old.stop()
         source = nil
     }

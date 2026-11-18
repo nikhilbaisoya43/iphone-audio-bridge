@@ -22,6 +22,12 @@ struct ContentView: View {
                     if !audio.hasWiredOutput {
                         Label("Plug in wired earphones", systemImage: "headphones")
                     }
+                    if audio.micOn {
+                        Text("🎙 Mic in use by Mac").foregroundColor(.red)
+                    }
+                    if audio.micPending {
+                        Text("Mic waiting — unlock iPhone").foregroundColor(.orange)
+                    }
                     if let err = session.lastError ?? audio.lastError {
                         Text(err).foregroundColor(.red)
                     }
@@ -43,7 +49,7 @@ struct ContentView: View {
                         get: { audio.callMode },
                         set: { audio.setCallMode($0) }))
                 } footer: {
-                    Text("On = iPhone echo and noise cancellation, phone-call sound quality. Off = full stereo quality (best with wired earphones).")
+                    Text("On = iPhone echo and noise cancellation, phone-call sound quality. Off = full stereo quality (best with wired earphones). Applies only while the Mac uses the iPhone mic.")
                 }
 
                 Section("Macs on Wi-Fi") {

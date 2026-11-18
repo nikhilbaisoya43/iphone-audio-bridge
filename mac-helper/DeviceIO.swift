@@ -26,6 +26,18 @@ final class DeviceIO {
     private var ioProc: AudioDeviceIOProcID?
     private var deviceListBlock: AudioObjectPropertyListenerBlock?
 
+    // Session-scoped IO. The loopback IOProc (internal device input = Mac audio to the phone, and the
+    // internal output = phone mic) runs only while the public device is running somewhere, so macOS
+    // shows its mic indicator only while an app actually uses the iPhone device.
+    private var sessionActive = false
+    private var publicDevice: AudioObjectID?
+    private var runningBlock: AudioObjectPropertyListenerBlock?
+    private var stopWork: DispatchWorkItem?
+    /// Main queue. Fired with true when the IOProc starts and false when it stops.
+    var onIORunning: ((Bool) -> Void)?
+    /// How long the IOProc keeps running after the public device stops running.
+    static let idleStopDelay: TimeInterval = 2
+
     deinit {
         stereoScratch.deallocate()
         monoScratch.deallocate()
@@ -60,6 +72,82 @@ final class DeviceIO {
         let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
         deviceListBlock = block
         _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, DispatchQueue.main, block)
+    }
+
+    // MARK: - Session IO (main queue)
+
+    /// Call after the public device is shown (conn=1). The IOProc follows the public device's running state.
+    func beginSession() {
+        sessionActive = true
+        attachPublic()
+    }
+
+    /// Stops watching and stops the IOProc. Idempotent.
+    func endSession() {
+        sessionActive = false
+        detachPublic()
+        stopWork?.cancel()
+        stopWork = nil
+        stopIO()
+    }
+
+    /// Call when the system device list changed during a session (the public device may have appeared).
+    func devicesChanged() {
+        guard sessionActive else { return }
+        attachPublic()
+    }
+
+    private func attachPublic() {
+        guard sessionActive else { return }
+        let dev = DeviceIO.deviceID(uid: DeviceIO.publicUID)
+        if dev != nil && dev == publicDevice { reevaluate(); return }
+        detachPublic()
+        guard let d = dev else { reevaluate(); return }
+        var a = DeviceIO.addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.reevaluate() }
+        guard AudioObjectAddPropertyListenerBlock(d, &a, DispatchQueue.main, block) == noErr else {
+            reevaluate()
+            return
+        }
+        publicDevice = d
+        runningBlock = block
+        reevaluate()
+    }
+
+    private func detachPublic() {
+        if let d = publicDevice, let block = runningBlock {
+            var a = DeviceIO.addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
+            AudioObjectRemovePropertyListenerBlock(d, &a, DispatchQueue.main, block)
+        }
+        publicDevice = nil
+        runningBlock = nil
+    }
+
+    private func isPublicRunning() -> Bool {
+        guard let d = publicDevice else { return false }
+        var a = DeviceIO.addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(d, &a, 0, nil, &size, &running) == noErr else { return false }
+        return running != 0
+    }
+
+    /// Starts the IOProc while the public device runs; stops it `idleStopDelay` after it stops.
+    private func reevaluate() {
+        guard sessionActive else { return }
+        if isPublicRunning() {
+            stopWork?.cancel()
+            stopWork = nil
+            startIO()
+        } else if ioProc != nil, stopWork == nil {
+            let w = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.stopWork = nil
+                self.stopIO()
+            }
+            stopWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + DeviceIO.idleStopDelay, execute: w)
+        }
     }
 
     // MARK: - Driver control
@@ -103,9 +191,9 @@ final class DeviceIO {
 
     // MARK: - IOProc
 
-    /// Starts the IOProc on the internal device. Call from the main thread (not the audio thread).
+    /// Starts the IOProc on the internal device. Idempotent. Main thread only (not the audio thread).
     @discardableResult
-    func startIO() -> Bool {
+    private func startIO() -> Bool {
         guard ioProc == nil, let dev = DeviceIO.internalDeviceID() else { return false }
         let sp = speakerRing, mp = micRing
         let ss = stereoScratch, sm = monoScratch
@@ -122,14 +210,17 @@ final class DeviceIO {
         }
         ioDevice = dev
         ioProc = proc
+        onIORunning?(true)
         return true
     }
 
-    func stopIO() {
+    /// Idempotent. Main thread only.
+    private func stopIO() {
         guard let proc = ioProc else { return }
         AudioDeviceStop(ioDevice, proc)
         AudioDeviceDestroyIOProcID(ioDevice, proc)
         ioProc = nil
+        onIORunning?(false)
     }
 
     /// Real-time callback body. No allocation, no locks other than the PCMRing trylock, no logging.

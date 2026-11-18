@@ -18,6 +18,10 @@ final class AppState: ObservableObject {
     @Published private(set) var latencyChoice: LatencyChoice
     /// Effective profile while a session is active, nil otherwise.
     @Published private(set) var profile: LatencyProfile?
+    /// A Mac app reads the iPhone mic (driver 'mius'). Only meaningful while a session is active.
+    @Published private(set) var micNeeded = false
+    /// The loopback IOProc runs, i.e. Mac audio is being sent to the iPhone.
+    @Published private(set) var sendingAudio = false
 
     private let deviceIO = DeviceIO()
     private let volume = VolumeSync()
@@ -39,6 +43,7 @@ final class AppState: ObservableObject {
 
         volume.onChange = { [weak self] v in self?.session?.sendVolume(v) }
         deviceIO.watchDevices { [weak self] in self?.devicesChanged() }
+        deviceIO.onIORunning = { [weak self] on in self?.sendingAudio = on }
         volume.refresh()
 
         wifi.onPeer = { [weak self] peer in self?.installWiFi(peer) }
@@ -156,7 +161,7 @@ final class AppState: ObservableObject {
             self.connection?.name = name
         }
         let initial = modePolicy.begin()
-        guard s.start(profile: initial) else {
+        guard s.start(profile: initial, micNeeded: modePolicy.micNeeded) else {
             t.send(.bye)
             t.close()
             return
@@ -164,6 +169,7 @@ final class AppState: ObservableObject {
         session = s
         connection = ConnectionInfo(name: remoteName ?? "iPhone", kind: t.kind, rttMs: nil)
         profile = initial
+        micNeeded = modePolicy.micNeeded
         deviceIO.setDriverLatency(frames: initial.driverLatencyFrames)
         startModeTimer()
         usbLog.info("session start via \(t.kind, privacy: .public)")
@@ -176,6 +182,7 @@ final class AppState: ObservableObject {
             session = nil
             connection = nil
             profile = nil
+            micNeeded = false
             stopModeTimer()
             deviceIO.setDriverLatency(frames: LatencyProfile.call.driverLatencyFrames)
         }
@@ -203,12 +210,19 @@ final class AppState: ObservableObject {
     private func modeTick() {
         guard let s = session else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard modePolicy.evaluate(inputActive: deviceIO.publicInputActive(), now: now) else { return }
+        let change = modePolicy.evaluate(inputActive: deviceIO.publicInputActive(), now: now)
+        micNeeded = modePolicy.micNeeded
+        guard change.any else { return }
         let p = modePolicy.effective
-        profile = p
-        s.setProfile(p)
-        deviceIO.setDriverLatency(frames: p.driverLatencyFrames)
-        usbLog.info("profile -> \(p.label.lowercased(), privacy: .public)")
+        if change.profile {
+            profile = p
+            deviceIO.setDriverLatency(frames: p.driverLatencyFrames)
+            usbLog.info("profile -> \(p.label.lowercased(), privacy: .public)")
+        }
+        if change.mic {
+            usbLog.info("iPhone mic needed -> \(self.micNeeded, privacy: .public)")
+        }
+        s.setMode(p, micNeeded: modePolicy.micNeeded)
     }
 
     private func transportClosed(_ oid: ObjectIdentifier) {
@@ -219,6 +233,7 @@ final class AppState: ObservableObject {
     private func devicesChanged() {
         driverInstalled = DeviceIO.internalDeviceID() != nil
         volume.refresh()
+        deviceIO.devicesChanged()
         if !driverInstalled, let s = session {
             endSession(s, sendBye: false)
         }

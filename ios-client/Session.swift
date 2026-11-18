@@ -32,7 +32,8 @@ final class Session: ObservableObject {
     private var decoder: OpusDecoder?
     private var jitter = JitterBuffer()
     private var micSeq: UInt16 = 0
-    private var micMuted = false            // Mac is in the music profile: no app reads the iPhone mic
+    private var micWanted = false           // Mac says an app reads the iPhone mic: capture and send
+    private var bufferDepth = 0             // jitter target in frames; a change re-primes the buffer
     private var lastRx: UInt32 = 0
     private var micFrame = [Float](repeating: 0, count: IAB.frameSamples)
     private let silence = [Float](repeating: 0, count: IAB.frameSamples * IAB.speakerChannels)
@@ -82,7 +83,8 @@ final class Session: ObservableObject {
         decoder = OpusDecoder(channels: IAB.speakerChannels)
         jitter.reset()
         micSeq = 0
-        micMuted = false                    // until the Mac's first .mode says otherwise
+        micWanted = false                   // until the Mac's first .mode says otherwise
+        bufferDepth = 0
         audio.speakerRing.clear()
         audio.micRing.clear()
 
@@ -118,6 +120,7 @@ final class Session: ObservableObject {
         }
         encoder = nil
         decoder = nil
+        micWanted = false
         jitter.reset()
         ui {
             self.audio.stop()
@@ -183,13 +186,21 @@ final class Session: ObservableObject {
             let depth = max(2, ms / 20)
             // reset() re-primes at the new target. Changing targetDepth alone does nothing
             // while the buffer is already primed, so the new delay would never take effect.
-            jitter.reset()
-            jitter.targetDepth = depth
-            jitter.maxDepth = depth * 2 + 5
-            // Music profile: no app on the Mac reads the iPhone mic, so the mic is not captured or sent.
-            micMuted = profile == 1
+            // The Mac also sends .mode when only the mic flag changes; that must not re-prime playback.
+            if depth != bufferDepth {
+                jitter.reset()
+                jitter.targetDepth = depth
+                jitter.maxDepth = depth * 2 + 5
+                bufferDepth = depth
+            }
+            // Mic: from the Mac's flag, or for older Macs (3-byte mode) the call profile.
+            let need = p.modeMicNeeded ?? (profile == 0)
+            micWanted = need
             let name = profile == 0 ? "Call" : "Music"
-            ui { self.modeLabel = "\(name) (\(ms) ms)" }
+            ui {
+                self.modeLabel = "\(name) (\(ms) ms)"
+                self.audio.setMicEnabled(need)
+            }
         case .bye:
             teardown(sendBye: false)
             ui { self.lastError = "Mac disconnected" }
@@ -201,10 +212,11 @@ final class Session: ObservableObject {
     private func onTick() {
         guard let t = transport else { return }
 
-        // (a) Mic -> encode -> send, one 20 ms frame per iteration. When muted, captured audio is
-        // discarded instead. micSeq does not advance, so the Mac sees no seq gap and re-primes.
-        if micMuted { audio.micRing.clear() }
-        while !micMuted && audio.micRing.available >= IAB.frameSamples {
+        // (a) Mic -> encode -> send, one 20 ms frame per iteration. Only while the Mac wants the mic
+        // (micWanted); otherwise captured audio is discarded. micSeq does not advance then, so the Mac
+        // sees no seq gap and re-primes.
+        if !micWanted { audio.micRing.clear() }
+        while micWanted && audio.micRing.available >= IAB.frameSamples {
             _ = micFrame.withUnsafeMutableBufferPointer { buf in
                 audio.micRing.read(into: buf.baseAddress!, count: IAB.frameSamples)
             }

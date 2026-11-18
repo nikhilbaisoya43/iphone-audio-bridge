@@ -12,6 +12,12 @@ struct MenuBarView: View {
             if let p = state.profile {
                 Text("Profile: \(p.label) (\(p.bufferMs) ms)")
             }
+            if state.sendingAudio {
+                Text("Sending Mac audio to iPhone")
+            }
+            if state.micNeeded {
+                Text("iPhone mic in use")
+            }
             Button("Disconnect") { state.disconnect() }
         }
 

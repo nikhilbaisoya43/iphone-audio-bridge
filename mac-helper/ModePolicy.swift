@@ -24,8 +24,18 @@ enum LatencyChoice: String, CaseIterable {
     }
 }
 
-/// Chooses the effective profile. Auto: CALL as soon as input is read; back to MUSIC only after
+/// Which parts of the mode changed in one evaluation.
+struct ModeChange: Equatable {
+    var profile: Bool
+    var mic: Bool
+    var any: Bool { profile || mic }
+}
+
+/// Chooses the effective profile and whether the iPhone mic is needed.
+/// Profile: Auto: CALL as soon as input is read; back to MUSIC only after
 /// the input has been idle for `idleHoldSeconds`. Fixed choices apply immediately.
+/// micNeeded ignores the latency choice: on as soon as the public input is read, off after
+/// `idleHoldSeconds` without a read.
 /// Main queue only.
 final class ModePolicy {
     static let idleHoldSeconds: TimeInterval = 3
@@ -35,23 +45,36 @@ final class ModePolicy {
         didSet { UserDefaults.standard.set(choice.rawValue, forKey: ModePolicy.defaultsKey) }
     }
     private(set) var effective: LatencyProfile = .music
+    private(set) var micNeeded = false
     private var lastActive: TimeInterval?
+    private var lastMicActive: TimeInterval?
 
     init() {
         let saved = UserDefaults.standard.string(forKey: ModePolicy.defaultsKey)
         choice = saved.flatMap(LatencyChoice.init(rawValue:)) ?? .auto
     }
 
-    /// Resets state at session start and returns the profile to start with.
+    /// Resets state at session start and returns the profile to start with. The mic starts off.
     func begin() -> LatencyProfile {
         lastActive = nil
+        lastMicActive = nil
+        micNeeded = false
         effective = fixedProfile ?? .music
         return effective
     }
 
-    /// Feeds one poll sample. Returns true when the effective profile changed.
-    func evaluate(inputActive: Bool, now: TimeInterval) -> Bool {
-        let before = effective
+    /// Feeds one poll sample. Reports which of profile / micNeeded changed.
+    func evaluate(inputActive: Bool, now: TimeInterval) -> ModeChange {
+        let beforeProfile = effective
+        let beforeMic = micNeeded
+
+        if inputActive {
+            lastMicActive = now
+            micNeeded = true
+        } else if micNeeded, let last = lastMicActive, now - last >= ModePolicy.idleHoldSeconds {
+            micNeeded = false
+        }
+
         if let fixed = fixedProfile {
             effective = fixed
         } else if inputActive {
@@ -60,7 +83,7 @@ final class ModePolicy {
         } else if effective == .call, let last = lastActive, now - last >= ModePolicy.idleHoldSeconds {
             effective = .music
         }
-        return effective != before
+        return ModeChange(profile: effective != beforeProfile, mic: micNeeded != beforeMic)
     }
 
     private var fixedProfile: LatencyProfile? {

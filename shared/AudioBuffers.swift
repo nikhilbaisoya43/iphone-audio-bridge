@@ -69,9 +69,15 @@ public final class JitterBuffer {
 
     public var targetDepth: Int            // frames to hold before starting (3 = 60 ms)
     public var maxDepth: Int
+    /// Clock in milliseconds. Injectable so tests can drive time.
+    public var clock: () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
+    /// After this long with no insert, held frames are played even if fewer than targetDepth
+    /// (the tail of a talk-spurt that ended before the buffer primed).
+    public static let tailHoldMs: Double = 60
     private var frames: [UInt16: [Float]] = [:]
     private var nextSeq: UInt16?
     private var primed = false
+    private var lastInsertMs: Double?
 
     public init(targetDepth: Int = 3, maxDepth: Int = 10) {
         self.targetDepth = targetDepth; self.maxDepth = maxDepth
@@ -80,6 +86,7 @@ public final class JitterBuffer {
     public func insert(seq: UInt16, samples: [Float]) {
         if let n = nextSeq, Int16(bitPattern: seq &- n) < 0 { return } // late, already played
         frames[seq] = samples
+        lastInsertMs = clock()
         if nextSeq == nil { nextSeq = seq }
         if frames.count > maxDepth { // too far behind: jump to the oldest we hold
             nextSeq = frames.keys.min { Int16(bitPattern: $0 &- nextSeq!) < Int16(bitPattern: $1 &- nextSeq!) }
@@ -90,7 +97,9 @@ public final class JitterBuffer {
     public func pop() -> Output {
         guard let n = nextSeq else { return .empty }
         if !primed {
-            guard frames.count >= targetDepth else { return .empty }
+            // Re-prime at targetDepth, or play a short tail once no frame has arrived for tailHoldMs.
+            let stalled = !frames.isEmpty && lastInsertMs.map { clock() - $0 >= JitterBuffer.tailHoldMs } == true
+            guard frames.count >= targetDepth || stalled else { return .empty }
             primed = true
         }
         if let f = frames.removeValue(forKey: n) { nextSeq = n &+ 1; return .frame(f) }
@@ -99,5 +108,5 @@ public final class JitterBuffer {
         return .missing
     }
 
-    public func reset() { frames.removeAll(); nextSeq = nil; primed = false }
+    public func reset() { frames.removeAll(); nextSeq = nil; primed = false; lastInsertMs = nil }
 }

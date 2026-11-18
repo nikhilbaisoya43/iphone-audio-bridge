@@ -24,6 +24,7 @@ final class AppModel: ObservableObject {
         ) { [weak self] _ in
             self?.usb.restart()       // listener may have gone stale while suspended
             self?.browser.restart()   // same for the Bonjour browser ("defunct connection")
+            self?.session.audio.appDidBecomeActive()   // retry a mic request waiting for an unlocked phone
         }
     }
 

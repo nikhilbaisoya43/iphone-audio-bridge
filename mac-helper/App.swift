@@ -8,7 +8,7 @@ struct MacAudioBridgeApp: App {
         MenuBarExtra {
             MenuBarView(state: state)
         } label: {
-            Image(systemName: "iphone.radiowaves.left.and.right")
+            Image(systemName: state.micNeeded ? "mic.fill" : "iphone.radiowaves.left.and.right")
         }
         .menuBarExtraStyle(.menu)
     }
