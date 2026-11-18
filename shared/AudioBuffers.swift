@@ -68,35 +68,69 @@ public final class PCMRing {
     }
 }
 
-/// Adaptive-ish jitter buffer for 20 ms frames. Not thread-safe: use from one queue.
+/// Jitter buffer for 20 ms frames, reordered by seq. Not thread-safe: use from one queue.
+/// Encoded packets are decoded when popped (in playout order), so the decoder state is right for
+/// packet-loss concealment. PCM frames are stored as they are.
 public final class JitterBuffer {
     public enum Output { case frame([Float]), missing, empty }
 
+    private enum Entry { case pcm([Float]), packet(Packet) }
+
     public var targetDepth: Int            // frames to hold before starting (3 = 60 ms)
     public var maxDepth: Int
+    /// Decodes an encoded packet at pop time. nil = the frame cannot be decoded and counts as missing.
+    public var decode: ((Packet) -> [Float]?)?
     /// Clock in milliseconds. Injectable so tests can drive time.
     public var clock: () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
     /// After this long with no insert, held frames are played even if fewer than targetDepth
     /// (the tail of a talk-spurt that ended before the buffer primed).
     public static let tailHoldMs: Double = 60
-    private var frames: [UInt16: [Float]] = [:]
+    private var frames: [UInt16: Entry] = [:]
     private var nextSeq: UInt16?
-    private var primed = false
+    private(set) var primed = false
+    /// After the target was raised: pops wait until the buffer refills to the new target (or stalls).
+    private(set) var holding = false
     private var lastInsertMs: Double?
+    /// Frames discarded to stay within maxDepth or after a target was lowered.
+    public private(set) var droppedFrames = 0
+    /// true (default): an empty buffer re-primes at once. false: the owner decides when to re-prime
+    /// (`rePrime()`), so a steady stream that drains the buffer between packets does not underrun.
+    public var autoRePrime = true
 
     public init(targetDepth: Int = 3, maxDepth: Int = 10) {
         self.targetDepth = targetDepth; self.maxDepth = maxDepth
     }
 
-    public func insert(seq: UInt16, samples: [Float]) {
+    /// Frames waiting in the buffer (not yet popped).
+    public var heldCount: Int { frames.count }
+
+    public func insert(seq: UInt16, samples: [Float]) { store(seq, .pcm(samples)) }
+
+    public func insert(seq: UInt16, packet: Packet) { store(seq, .packet(packet)) }
+
+    private func store(_ seq: UInt16, _ e: Entry) {
         if let n = nextSeq, Int16(bitPattern: seq &- n) < 0 { return } // late, already played
-        frames[seq] = samples
+        frames[seq] = e
         lastInsertMs = clock()
         if nextSeq == nil { nextSeq = seq }
         if frames.count > maxDepth { // too far behind: jump to the oldest we hold
             nextSeq = frames.keys.min { Int16(bitPattern: $0 &- nextSeq!) < Int16(bitPattern: $1 &- nextSeq!) }
-            while frames.count > targetDepth, let n = nextSeq { frames[n] = nil; nextSeq = n &+ 1 }
+            while frames.count > targetDepth, let n = nextSeq { frames[n] = nil; nextSeq = n &+ 1; droppedFrames += 1 }
         }
+    }
+
+    /// Changes the target without a re-prime. Raised: pops pause until the buffer holds the new target.
+    /// Lowered: the oldest frames are dropped down to the new target.
+    public func setTargetDepth(_ n: Int) {
+        if n > targetDepth { holding = primed } else { holding = false }
+        targetDepth = n
+        while frames.count > n, let s = nextSeq { frames[s] = nil; nextSeq = s &+ 1; droppedFrames += 1 }
+    }
+
+    /// Re-prime at targetDepth without dropping held frames (after an outage).
+    public func rePrime() {
+        primed = false
+        holding = false
     }
 
     public func pop() -> Output {
@@ -113,11 +147,29 @@ public final class JitterBuffer {
                 n = oldest
                 nextSeq = oldest
             }
+        } else if holding {
+            let stalled = lastInsertMs.map { clock() - $0 >= JitterBuffer.tailHoldMs } ?? true
+            if frames.count < targetDepth && !stalled { return .empty }
+            holding = false
         }
-        if let f = frames.removeValue(forKey: n) { nextSeq = n &+ 1; return .frame(f) }
-        if frames.isEmpty { primed = false; return .empty } // underrun: re-buffer
+        if let e = frames.removeValue(forKey: n) {
+            nextSeq = n &+ 1
+            if let f = materialize(e) { return .frame(f) }
+            return .missing
+        }
+        if frames.isEmpty {
+            if autoRePrime { primed = false; holding = false }   // underrun: re-buffer
+            return .empty
+        }
         nextSeq = n &+ 1
         return .missing
+    }
+
+    private func materialize(_ e: Entry) -> [Float]? {
+        switch e {
+        case .pcm(let f): return f
+        case .packet(let p): return decode?(p)
+        }
     }
 
     /// Next frame to play: the buffered frame, `silence` for a missing one, or nil when not ready.
@@ -129,5 +181,7 @@ public final class JitterBuffer {
         }
     }
 
-    public func reset() { frames.removeAll(); nextSeq = nil; primed = false; lastInsertMs = nil }
+    public func reset() {
+        frames.removeAll(); nextSeq = nil; primed = false; holding = false; lastInsertMs = nil
+    }
 }

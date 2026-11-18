@@ -28,14 +28,15 @@ final class Session: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var live = false
     private var encoder: OpusEncoder?
-    private var decoder: OpusDecoder?
-    private var jitter = JitterBuffer()
+    /// Mac -> phone stream: decode, jitter buffer, concealment, adaptive target, drift-corrected resampling.
+    private var playout: Playout?
+    private var modeName: String?           // "Call" / "Music" from the Mac's .mode
+    private var macProfile: UInt8?          // last .mode profile and start buffer, to tell a real change from a repeat
+    private var macStartMs: Int?
     private var link = LinkKeeper(now: 0, pingImmediately: false)
     private var micSeq: UInt16 = 0
     private var micWanted = false           // Mac says an app reads the iPhone mic: capture and send
-    private var bufferDepth = 0             // jitter target in frames; a change re-primes the buffer
     private var micFrame = [Float](repeating: 0, count: IAB.frameSamples)
-    private let silence = [Float](repeating: 0, count: IAB.frameSamples * IAB.speakerChannels)
     private var deviceName = ""
     private var macHeard = false            // any packet from the Mac in this session
     private var helloRetries = 0            // hello retransmits so far (max 5)
@@ -82,11 +83,15 @@ final class Session: ObservableObject {
         }
 
         encoder = OpusEncoder(channels: IAB.micChannels)
-        decoder = OpusDecoder(channels: IAB.speakerChannels)
-        jitter.reset()
+        let pl = Playout(channels: IAB.speakerChannels, decoder: OpusDecoder(channels: IAB.speakerChannels),
+                         driftCorrection: true, targetDepth: 3, maxDepth: 10)
+        pl.configure(range: DelayRange.call.frames, startFrames: 3, nowMs: iabNowMs())
+        playout = pl
+        macProfile = nil
+        macStartMs = nil
+        modeName = nil
         micSeq = 0
         micWanted = false                   // until the Mac's first .mode says otherwise
-        bufferDepth = 0
         audio.speakerRing.clear()
         audio.micRing.clear()
 
@@ -125,9 +130,8 @@ final class Session: ObservableObject {
             }
         }
         encoder = nil
-        decoder = nil
+        playout = nil
         micWanted = false
-        jitter.reset()
         ui {
             self.audio.stop()
             self.phase = .idle
@@ -157,9 +161,7 @@ final class Session: ObservableObject {
             }
         case .audio:
             markLive()
-            if let s = decodeAudio(p, channels: IAB.speakerChannels, decoder: decoder) {
-                jitter.insert(seq: p.seq, samples: s)
-            }
+            playout?.receive(p, nowMs: iabNowMs())
         case .volume:
             if let v = p.volumeValue {
                 ui {
@@ -185,28 +187,30 @@ final class Session: ObservableObject {
 
     private func applyMode(_ p: Packet) {
         guard let profile = p.modeProfile, let rawMs = p.modeBufferMs else { return }
-        // Jitter target: frames to hold before playback (20 ms each), and a cap that trims
-        // the buffer back to the target if it grows past it.
-        // Clamp first: a bogus or hostile value must not make the jitter target huge (or negative).
+        // The Mac's buffer is the starting point. The phone then adapts within the profile's range.
+        // Clamp first: a bogus or hostile value must not make the target huge (or negative).
         let ms = min(max(rawMs, 20), 2000)
-        let depth = max(2, ms / 20)
-        // reset() re-primes at the new target. Changing targetDepth alone does nothing
-        // while the buffer is already primed, so the new delay would never take effect.
-        // The Mac also sends .mode when only the mic flag changes; that must not re-prime playback.
-        if depth != bufferDepth {
-            jitter.reset()
-            jitter.targetDepth = depth
-            jitter.maxDepth = depth * 2 + 5
-            bufferDepth = depth
+        // Re-prime only when the profile or the start buffer changes. The Mac also sends .mode when only
+        // the mic flag changes; that must not re-prime playback.
+        if profile != macProfile || ms != macStartMs {
+            macProfile = profile
+            macStartMs = ms
+            let range = profile == 0 ? DelayRange.call : DelayRange.music
+            playout?.configure(range: range.frames, startFrames: ms / 20, nowMs: iabNowMs())
         }
         // Mic: from the Mac's flag, or for older Macs (3-byte mode) the call profile.
         let need = p.modeMicNeeded ?? (profile == 0)
         micWanted = need
-        let name = profile == 0 ? "Call" : "Music"
-        ui {
-            self.modeLabel = "\(name) (\(ms) ms)"
-            self.audio.setMicEnabled(need)
-        }
+        modeName = profile == 0 ? "Call" : "Music"
+        publishMode()
+        ui { self.audio.setMicEnabled(need) }
+    }
+
+    /// Shows "Call (≈80 ms)": the buffer the phone is holding now, which the adaptive delay may change.
+    private func publishMode() {
+        guard let name = modeName, let pl = playout else { return }
+        let text = "\(name) (≈\(pl.targetFrames * 20) ms)"
+        ui { self.modeLabel = text }
     }
 
     // MARK: - 10 ms tick (queue)
@@ -239,11 +243,9 @@ final class Session: ObservableObject {
             micSeq &+= 1
         }
 
-        // (b) Jitter buffer -> speaker ring, keeping ~60 ms queued.
-        let threshold = IAB.frameSamples * IAB.speakerChannels * 3
-        while audio.speakerRing.available < threshold, let f = jitter.next(silence: silence) {
-            audio.speakerRing.write(f)
-        }
+        // (b) Playout -> speaker ring, keeping ~60 ms queued. Adaptive target and drift control run in tick().
+        if playout?.tick(nowMs: now) != nil { publishMode() }
+        playout?.fill(into: audio.speakerRing)
 
         // (c) Keepalive and liveness.
         if let ts = link.pingIfDue(at: now) {

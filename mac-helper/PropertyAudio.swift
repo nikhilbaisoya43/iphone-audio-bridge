@@ -122,7 +122,8 @@ final class PropertyAudio {
     }
 }
 
-/// Paces mic pushes to the driver at the nominal rate: one 20 ms frame is owed per 20 ms of wall time.
+/// Paces mic pushes to the driver: one 20 ms frame is owed per 20 ms of wall time, scaled by `ppm`
+/// (the drift correction from Playout, clamped to +-300) so the push rate follows the iPhone's clock.
 /// Pure (no clock of its own): the caller passes `nowMs` (wrapping UInt32 ms, like `iabNowMs()`).
 /// At most `maxFramesPerTick` frames are due per call; the rest of a backlog carries to later ticks.
 struct MicPacer {
@@ -133,7 +134,7 @@ struct MicPacer {
     private var owedMs = 0.0
 
     /// Number of frames to push on this tick. Disabled: resets and returns 0.
-    mutating func framesDue(nowMs: UInt32, enabled: Bool) -> Int {
+    mutating func framesDue(nowMs: UInt32, enabled: Bool, ppm: Double = 0) -> Int {
         guard enabled else {
             last = nil
             owedMs = 0
@@ -144,7 +145,8 @@ struct MicPacer {
             return 0
         }
         last = nowMs
-        owedMs += Double(nowMs &- prev)
+        let rate = 1 + min(max(ppm, -DriftController.maxPPM), DriftController.maxPPM) / 1_000_000
+        owedMs += Double(nowMs &- prev) * rate
         let n = min(Int(owedMs / MicPacer.frameMs), MicPacer.maxFramesPerTick)
         owedMs -= Double(n) * MicPacer.frameMs
         return n
