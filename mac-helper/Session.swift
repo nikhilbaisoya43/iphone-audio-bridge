@@ -184,6 +184,8 @@ final class Session {
             report("bye")
         case .volume, .mode:
             break   // phone never sends volume or mode to the Mac
+        case .pairCommit, .pairKey, .pairReveal, .pairResult, .secHello, .secAccept, .secReject, .sealed:
+            break   // handshake packets never reach a session (MacLink consumes them)
         }
     }
 

@@ -178,6 +178,8 @@ final class Session: ObservableObject {
         case .bye:
             teardown(sendBye: false)
             ui { self.lastError = "Mac disconnected" }
+        case .pairCommit, .pairKey, .pairReveal, .pairResult, .secHello, .secAccept, .secReject, .sealed:
+            break   // handshake packets are consumed by PhoneLink before a session exists
         }
     }
 

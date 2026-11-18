@@ -30,6 +30,27 @@ struct MenuBarView: View {
                 Button("Reconnect") { state.reconnect() }
             }
 
+            if let prompt = state.pairingPrompt {
+                Divider()
+                Text("Pair \"\(prompt.peerName)\"? Code \(prompt.code)")
+                Button("Allow") { state.decidePairing(true) }
+                Button("Deny") { state.decidePairing(false) }
+            }
+
+            if let note = state.notice {
+                Text(note)
+            }
+
+            Divider()
+
+            Text("Paired iPhones")
+            if state.pairedPeers.isEmpty {
+                Text("None yet")
+            }
+            ForEach(state.pairedPeers, id: \.id) { peer in
+                Button("Forget \(peer.name)") { state.forget(peer) }
+            }
+
             Divider()
 
             Picker("Mode", selection: Binding(

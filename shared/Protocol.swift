@@ -23,6 +23,17 @@ public enum PacketType: UInt8 {
     case bye = 6
     case mode = 7   // payload: u8 profile (0 = call, 1 = music) + u16 BE jitter target in ms
                     //          + u8 flags (bit0 = micNeeded). 3-byte payloads come from older Macs.
+    // Protocol v2 (pairing + secure session, see SecureLink.swift). Pairing and handshake packets travel
+    // in plain; after the handshake every v1 packet travels inside `sealed`. Payloads (integers big-endian):
+    case pairCommit = 8   // phone -> Mac: P_s (32, Curve25519 raw) | C (32, SHA256(nonceP ‖ P_s)) | name (UTF-8, rest)
+    case pairKey = 9      // Mac -> phone: M_s (32) | nonceM (32) | name (UTF-8, rest)
+    case pairReveal = 10  // phone -> Mac: nonceP (32)
+    case pairResult = 11  // Mac -> phone: u8 status (0 = ok, 1 = denied). Sent plain on deny, sealed on ok.
+    case secHello = 12    // phone -> Mac: u16 version | u32 caps | deviceID (8) | E_p (32)
+    case secAccept = 13   // Mac -> phone: deviceID (8) | E_m (32) | u16 version | u32 caps
+    case secReject = 14   // Mac -> phone: u8 reason (1 = notPaired, 2 = versionMismatch) | u16 Mac version
+    case sealed = 15      // either way: u64 counter | ChaCha20-Poly1305 (ciphertext ‖ 16-byte tag) of one inner Packet.
+                          //   AAD = this packet's 12-byte outer header. Nonce = 4 zero bytes ‖ counter (BE).
 }
 
 public enum PacketFlags {

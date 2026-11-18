@@ -5,8 +5,10 @@ struct ContentView: View {
     @ObservedObject var session: Session
     @ObservedObject var browser: Browser
     @ObservedObject var audio: AudioEngine
+    @ObservedObject var pairingUI: PairingUI
     let onConnect: (MacEndpoint) -> Void
     let onDisconnect: () -> Void
+    let onForget: (PairedPeer) -> Void
 
     var body: some View {
         NavigationStack {
@@ -30,6 +32,9 @@ struct ContentView: View {
                     }
                     if let err = session.lastError ?? audio.lastError {
                         Text(err).foregroundColor(.red)
+                    }
+                    if let note = pairingUI.note {
+                        Text(note).foregroundColor(.secondary)
                     }
                     if session.phase != .idle {
                         Button("Disconnect", role: .destructive, action: onDisconnect)
@@ -61,10 +66,36 @@ struct ContentView: View {
                         }
                     }
                     ForEach(browser.macs) { mac in
-                        Button(mac.name) { onConnect(mac) }
+                        Button {
+                            onConnect(mac)
+                        } label: {
+                            HStack {
+                                Text(mac.name)
+                                Spacer()
+                                if pairedPeer(named: mac.name) != nil {
+                                    Text("Paired").foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .swipeActions {
+                            if let p = pairedPeer(named: mac.name) {
+                                Button("Forget this Mac", role: .destructive) { onForget(p) }
+                            }
+                        }
                     }
                     if !browser.macs.isEmpty, let f = browser.failure {
                         Text(f).foregroundColor(.red)
+                    }
+                }
+
+                if !pairingUI.pairedMacs.isEmpty {
+                    Section("Paired Macs") {
+                        ForEach(pairingUI.pairedMacs, id: \.id) { p in
+                            Text(p.name)
+                                .swipeActions {
+                                    Button("Forget this Mac", role: .destructive) { onForget(p) }
+                                }
+                        }
                     }
                 }
 
@@ -74,7 +105,20 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Mac Audio")
+            .sheet(isPresented: Binding(
+                get: { pairingUI.code != nil },
+                set: { if !$0 { pairingUI.code = nil } })
+            ) {
+                PairingSheet(code: pairingUI.code ?? "", onCancel: {
+                    pairingUI.code = nil
+                    onDisconnect()
+                })
+            }
         }
+    }
+
+    private func pairedPeer(named name: String) -> PairedPeer? {
+        pairingUI.pairedMacs.first { $0.name == name }
     }
 
     private var statusText: String {
@@ -86,5 +130,27 @@ struct ContentView: View {
         case .streaming:
             return "Connected to \(session.macName ?? "Mac") via \(session.kind ?? "?")"
         }
+    }
+}
+
+/// Shown while a pairing waits for the Mac's Allow.
+struct PairingSheet: View {
+    let code: String
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Pair with your Mac").font(.headline)
+            Text("Check the Mac shows \(code)")
+                .font(.title2.monospacedDigit())
+            Text("Click Allow in the Mac menu bar to finish. The code must match on both screens.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            ProgressView()
+            Button("Cancel", role: .cancel, action: onCancel)
+        }
+        .padding()
+        .presentationDetents([.medium])
     }
 }

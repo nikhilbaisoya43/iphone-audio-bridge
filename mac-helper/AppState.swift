@@ -2,6 +2,11 @@ import Combine
 import Foundation
 import ServiceManagement
 
+struct PairingPrompt: Equatable {
+    let code: String
+    let peerName: String
+}
+
 struct ConnectionInfo: Equatable {
     var name: String
     var kind: String        // "USB" or "Wi-Fi"
@@ -38,8 +43,24 @@ final class AppState: ObservableObject {
     private let modePolicy = ModePolicy()
     private var modeTimer: DispatchSourceTimer?
     private var session: Session?
+    /// Link (handshake + sealed transport) that the active session runs on, and its paired phone.
+    private var sessionLink: MacLink?
+    private var sessionPeerID: Data?
+    /// Every raw transport that is still handshaking or running a session, keyed by its transport identity.
+    private var links: [ObjectIdentifier: MacLink] = [:]
+    private var pairingLink: MacLink?
+    private let pairings: PairingStore = KeychainPairingStore()
+    /// nil when the Keychain identity could not be created: pairing and secure sessions are then off.
+    private let identityKey: X25519Private?
+    /// The code the user checks against the iPhone. Allow / Deny answer it.
+    @Published private(set) var pairingPrompt: PairingPrompt?
+    @Published private(set) var pairedPeers: [PairedPeer] = []
+    /// Last pairing or security message for the menu (e.g. "Paired with …", "iPhone app is outdated").
+    @Published private(set) var notice: String?
 
     init() {
+        identityKey = try? KeychainIdentityStore().identity()
+        pairedPeers = pairings.allPeers()
         driverInstalled = DeviceIO.internalDeviceID() != nil
         // First launch: start at login by default (user can turn it off in the menu).
         if !UserDefaults.standard.bool(forKey: "didAutoRegisterLogin") {
@@ -132,59 +153,119 @@ final class AppState: ObservableObject {
     /// Runs on the network queue, before the peer's first datagram is delivered.
     private func installWiFi(_ peer: WiFiPeer) {
         let oid = ObjectIdentifier(peer)
-        peer.onPacket = { [weak self, weak peer] p in
-            DispatchQueue.main.async {
-                if let peer = peer { self?.handle(p, from: peer) }
-            }
-        }
         peer.onClose = { [weak self] in
             DispatchQueue.main.async { self?.transportClosed(oid) }
         }
+        attach(peer)
     }
 
     /// Runs on the usbmux queue, before the stream's read thread starts.
     private func installUSB(_ t: StreamTransport) {
         let oid = ObjectIdentifier(t)
-        t.onPacket = { [weak self, weak t] p in
-            DispatchQueue.main.async {
-                if let t = t { self?.handle(p, from: t) }
-            }
-        }
         t.onClose = { [weak self] in
             self?.usb.connectionClosed(oid)
             DispatchQueue.main.async { self?.transportClosed(oid) }
         }
-        DispatchQueue.main.async { [weak self] in self?.startUSB(t) }
+        attach(t)
+    }
+
+    /// Every raw transport gets its own MacLink (pairing + handshake). Its packets hop to main here.
+    /// Runs before the transport starts delivering.
+    private func attach(_ raw: HelperTransport) {
+        let oid = ObjectIdentifier(raw)
+        guard let identity = identityKey else {
+            notice = "Keychain unavailable: iPhone pairing is off."
+            raw.close()
+            return
+        }
+        let name = Host.current().localizedName ?? "Mac"
+        let link = MacLink(raw: raw, handshake: MacHandshake(identity: identity, pairings: pairings, name: name))
+        links[oid] = link
+        link.onEvent = { [weak self] l, e in self?.linkEvent(oid, l, e) }
+        raw.onPacket = { [weak self] p in
+            DispatchQueue.main.async { self?.linkPacket(oid, p) }
+        }
     }
 
     // MARK: - Main-queue logic
 
-    private func handle(_ p: Packet, from t: Transport) {
-        if let s = session, s.transport === t {
-            s.receive(p)
-            return
+    private func linkPacket(_ oid: ObjectIdentifier, _ p: Packet) {
+        links[oid]?.receive(p, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Packets of an established session (already opened by SecureTransport).
+    private func sessionPacket(_ oid: ObjectIdentifier, _ p: Packet) {
+        guard let s = session, let l = links[oid], l === sessionLink else { return }
+        s.receive(p)
+    }
+
+    private func linkEvent(_ oid: ObjectIdentifier, _ link: MacLink, _ e: LinkEvent) {
+        switch e {
+        case .send, .pairingCode:
+            break   // .send was already written by MacLink; .pairingCode is phone-only
+        case .pairingPrompt(let code, let name):
+            pairingLink = link
+            pairingPrompt = PairingPrompt(code: code, peerName: name)
+            notice = nil
+            // An unanswered prompt expires on the handshake's own 60 s window.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Secure.pairingWindow + 1) { [weak self, weak link] in
+                guard let self = self, let l = link, l === self.pairingLink else { return }
+                l.tick(now: ProcessInfo.processInfo.systemUptime)
+            }
+        case .pairingEnded(let reason):
+            notice = reason
+            if link === pairingLink { clearPairing() }
+            deliverBye(link.raw)     // the pairResult before it is already written; bye tells the phone we are done
+            link.raw.close()
+        case .established(_, let peer, let paired):
+            if link === pairingLink { clearPairing() }
+            if paired {
+                notice = "Paired with \(peer.name)"
+                refreshPaired()
+            }
+            guard let secure = link.secure else { return }
+            secure.onPacket = { [weak self] p in self?.sessionPacket(oid, p) }
+            adopt(link, secure, peer: peer)
+        case .versionMismatch(let v):
+            notice = "iPhone app is a different version (v\(v)). Update the iPhone app."
+        case .legacyPeer:
+            notice = "iPhone app is outdated — update it"
+            deliverBye(link.raw)
+            link.raw.close()
+        case .failed(let msg):
+            notice = msg
+            link.raw.close()
         }
-        guard p.type == .hello else { return }
-        // A hello from a transport that already closed is stale (B5).
-        if let h = t as? HelperTransport, h.isClosed { return }
-        usbLog.info("hello via \(t.kind, privacy: .public), busy: \(self.session != nil), disconnected: \(self.userDisconnected)")
-        guard !userDisconnected, driverInstalled else {
-            refuse(t)
+    }
+
+    /// The handshake succeeded: applies the one-session rules (USB wins; a silent or same-phone session is replaced).
+    private func adopt(_ link: MacLink, _ secure: SecureTransport, peer: PairedPeer) {
+        guard driverInstalled, !userDisconnected else {
+            refuse(secure)
             return
         }
         if let s = session {
-            // B2: the same phone came back (same name), or the current session has been silent for 1.5 s.
-            // A USB session is not displaced by a Wi-Fi hello with the same name (USB wins).
-            let sameName = p.helloName != nil && p.helloName == connection?.name
-            let silent = s.secondsSinceReceive > 1.5
-            guard silent || (sameName && s.transport.kind != "USB") else {
-                refuse(t)
-                return
+            if secure.kind == "USB" {
+                guard s.transport.kind != "USB" else { refuse(secure); return }
+                endSession(s, sendBye: true)   // USB wins over Wi-Fi
+            } else {
+                // B2: the same phone came back, or the current session has been silent for 1.5 s.
+                // A USB session is not displaced by a Wi-Fi session with the same phone.
+                let sameDevice = peer.id == sessionPeerID
+                let silent = s.secondsSinceReceive > 1.5
+                guard silent || (sameDevice && s.transport.kind != "USB") else {
+                    refuse(secure)
+                    return
+                }
+                usbLog.info("session replaced (silent: \(silent, privacy: .public), same phone: \(sameDevice, privacy: .public))")
+                endSession(s, sendBye: false)
             }
-            usbLog.info("hello replaces session (silent: \(silent, privacy: .public), sameName: \(sameName, privacy: .public))")
-            endSession(s, sendBye: false)
         }
-        startSession(t, remoteName: p.helloName)
+        startSession(secure, remoteName: peer.name)
+        if let s = session, s.transport === secure {
+            sessionLink = link
+            sessionPeerID = peer.id
+        }
     }
 
     /// Sends `.bye` (bounded wait) and drops the peer.
@@ -193,19 +274,28 @@ final class AppState: ObservableObject {
         t.close()
     }
 
-    private func startUSB(_ t: StreamTransport) {
-        guard driverInstalled, !userDisconnected else {
-            t.close()
-            return
-        }
-        if let s = session {
-            if s.transport.kind == "USB" {
-                t.close()
-                return
-            }
-            endSession(s, sendBye: true)   // USB wins over Wi-Fi
-        }
-        startSession(t, remoteName: nil)
+    // MARK: - Pairing actions (main queue)
+
+    func decidePairing(_ allow: Bool) {
+        guard let l = pairingLink else { return }
+        l.decide(allow: allow, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Removes a paired iPhone. Its session, if running, ends (bye first).
+    func forget(_ peer: PairedPeer) {
+        pairings.remove(id: peer.id)
+        refreshPaired()
+        if sessionPeerID == peer.id, let s = session { endSession(s, sendBye: true) }
+        notice = "Forgot \(peer.name)"
+    }
+
+    private func clearPairing() {
+        pairingLink = nil
+        pairingPrompt = nil
+    }
+
+    private func refreshPaired() {
+        pairedPeers = pairings.allPeers()
     }
 
     private func startSession(_ t: Transport, remoteName: String?) {
@@ -246,6 +336,8 @@ final class AppState: ObservableObject {
         usbLog.info("session end (bye: \(sendBye))")
         if session === s {
             session = nil
+            sessionLink = nil
+            sessionPeerID = nil
             connection = nil
             profile = nil
             setMicNeeded(false)
@@ -307,8 +399,9 @@ final class AppState: ObservableObject {
     }
 
     private func transportClosed(_ oid: ObjectIdentifier) {
-        guard let s = session, ObjectIdentifier(s.transport as AnyObject) == oid else { return }
-        endSession(s, sendBye: false)
+        guard let l = links.removeValue(forKey: oid) else { return }
+        if l === pairingLink { clearPairing() }
+        if l === sessionLink, let s = session { endSession(s, sendBye: false) }
     }
 
     private func devicesChanged() {
