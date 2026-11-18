@@ -95,7 +95,7 @@ final class AppModel: ObservableObject {
                 self.pairingUI.note = paired ? "Paired with \(peer.name)" : nil
                 self.pairingUI.pairedMacs = self.pairings.allPeers()
             }
-            session.connect(secure, macName: peer.name)
+            session.connect(secure, macName: peer.name, nowPlaying: secure.session.peerCaps & IAB.capNowPlaying != 0)
         case .versionMismatch:
             publish {
                 self.pairingUI.code = nil

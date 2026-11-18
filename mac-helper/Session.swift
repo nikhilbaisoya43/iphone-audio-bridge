@@ -27,6 +27,8 @@ final class Session {
     var onRemoteName: ((Session, String) -> Void)?   // main queue
     /// Main queue. True when Mac audio is actually pulled from the driver (pcmo returned frames in the last second).
     var onSpeakerFlow: ((Session, Bool) -> Void)?
+    /// Main queue. A now-playing command (play, pause, next, ...) from the phone.
+    var onMediaCommand: ((Session, Packet) -> Void)?
 
     private let deviceIO: DeviceIO
     private let q = DispatchQueue(label: "session.tick", qos: .userInteractive)
@@ -182,6 +184,10 @@ final class Session {
             report("bye")
         case .volume, .mode:
             break   // phone never sends volume or mode to the Mac
+        case .mediaCommand:
+            onMain { s in s.onMediaCommand?(s, p) }
+        case .nowPlaying, .artworkChunk:
+            break   // Mac -> phone only
         case .pairCommit, .pairKey, .pairReveal, .pairResult, .secHello, .secAccept, .secReject, .sealed:
             break   // handshake packets never reach a session (MacLink consumes them)
         }

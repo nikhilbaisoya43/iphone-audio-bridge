@@ -11,7 +11,7 @@ public typealias X25519Public = Curve25519.KeyAgreement.PublicKey
 
 public enum Secure {
     public static let protocolVersion: UInt16 = 2
-    public static let capabilities: UInt32 = 0
+    public static let capabilities: UInt32 = IAB.capNowPlaying
     public static let pairingWindow: Double = 60        // seconds a pairing stays open (Mac side)
     public static let pairingAttemptsPerMinute = 3
     public static let nonceLength = 32
@@ -132,6 +132,10 @@ private func rd(_ b: [UInt8], _ o: Int, _ n: Int) -> UInt64 {
     return v
 }
 
+private extension UInt64 {
+    var u32: UInt32 { UInt32(truncatingIfNeeded: self) }
+}
+
 private func nameFrom(_ b: ArraySlice<UInt8>) -> String {
     String(decoding: b.prefix(64), as: UTF8.self)
 }
@@ -149,6 +153,8 @@ public final class SecureSession {
     private var seenAny = false
     private var window: UInt64 = 0          // bit i set: counter (maxSeen - i) was accepted
     private var dropped = 0
+    /// The peer's capability bits from its secHello / secAccept (IAB.capNowPlaying, ...). Set once by the handshake.
+    public internal(set) var peerCaps: UInt32 = 0
 
     init(sendKey: SymmetricKey, recvKey: SymmetricKey) {
         self.sendKey = sendKey
@@ -376,6 +382,7 @@ public final class PhoneHandshake {
         else {
             return fail("This iPhone is not paired with that Mac. Forget it on the Mac and pair again.")
         }
+        session.peerCaps = rd(b, 42, 4).u32
         state = .done
         return [.established(session, peer, paired: false)]
     }
@@ -428,6 +435,7 @@ public final class PhoneHandshake {
         else {
             return fail("Pairing aborted: the Mac's key does not match.")
         }
+        session.peerCaps = rd(b, 42, 4).u32
         state = .pairingSession(session, macKey: macKey, macName: macName)
         return []
     }
@@ -454,6 +462,7 @@ public final class MacHandshake {
         var startedAt: Double
         var phoneEph: X25519Public?
         var decision: Bool?          // set by decide(_:) when the user answers
+        var phoneCaps: UInt32 = 0    // from the phone's secHello (sent after the reveal)
     }
 
     private let identity: X25519Private
@@ -559,6 +568,7 @@ public final class MacHandshake {
             }
             var updated = pend
             updated.phoneEph = phoneEph
+            updated.phoneCaps = rd(b, 2, 4).u32
             pending = updated
             if updated.decision == true { return complete(updated, phoneEph: phoneEph) }
             return []
@@ -575,6 +585,7 @@ public final class MacHandshake {
         guard let session = try? SecureKeys.derive(isPhone: false, staticKey: identity, ephemeral: eph,
                                                    peerStatic: phoneKey, peerEphemeral: phoneEph)
         else { return [] }
+        session.peerCaps = rd(b, 2, 4).u32
         stage = .done
         return [
             .send(SecWire.secAccept(deviceID: secureDeviceID(identity.publicKey), eph: eph.publicKey.rawRepresentation)),
@@ -592,6 +603,7 @@ public final class MacHandshake {
                                                    peerStatic: phoneKey, peerEphemeral: phoneEph),
               let sealed = session.seal(SecWire.pairResult(ok: true))
         else { return endPairing(sendDenied: true, reason: "Pairing aborted.") }
+        session.peerCaps = pend.phoneCaps
         let peer = PairedPeer(key: phoneKey, name: pend.phoneName)
         pending = nil
         stage = .done

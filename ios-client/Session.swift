@@ -19,8 +19,15 @@ final class Session: ObservableObject {
     @Published private(set) var lastError: String?
     /// Mac-chosen latency profile, e.g. "Call (60 ms)". nil until the Mac sends one.
     @Published private(set) var modeLabel: String?
+    /// The Mac's current media (nil when none). `.stopped` hides the card.
+    @Published private(set) var nowPlaying: NowPlayingInfo?
+    @Published private(set) var nowPlayingArtwork: UIImage?
+    /// When `nowPlaying` arrived on this phone: the card and the lock screen count elapsed time from here.
+    @Published private(set) var nowPlayingAt = Date()
 
     let audio = AudioEngine()
+    /// Lock screen and Control Center for the Mac's media. Main queue.
+    let nowPlayingCenter = NowPlayingCenter()
     /// Serial queue shared with the transports so all callbacks are serialized with session state.
     let queue = DispatchQueue(label: "iab.session", qos: .userInteractive)
 
@@ -41,11 +48,14 @@ final class Session: ObservableObject {
     private var macHeard = false            // any packet from the Mac in this session
     private var helloRetries = 0            // hello retransmits so far (max 5)
     private var lastHelloMs: UInt32 = 0
+    private var nowPlayingCapable = false   // the Mac's secAccept/secHello caps include capNowPlaying
+    private let artwork = ArtworkReceiver() // cover reassembly and its one-time re-request
 
     // MARK: - Public (any thread for connect/disconnect; main for setVolume)
 
     /// Starts a session on `t`. A USB session is never replaced by Wi-Fi; a USB connection replaces anything.
-    func connect(_ t: Transport, macName name: String?) {
+    /// `nowPlaying`: the Mac advertised the now-playing capability in its handshake.
+    func connect(_ t: Transport, macName name: String?, nowPlaying: Bool = false) {
         queue.async {
             if let current = self.transport {
                 if current.kind == "USB" && t.kind != "USB" {
@@ -55,7 +65,15 @@ final class Session: ObservableObject {
                 }
                 self.teardown(sendBye: true)
             }
-            self.begin(t, macName: name)
+            self.begin(t, macName: name, nowPlaying: nowPlaying)
+        }
+    }
+
+    /// Any thread. A now-playing command for the Mac (ignored unless the session has the capability).
+    func sendMediaCommand(_ cmd: MediaCommand) {
+        queue.async {
+            guard self.nowPlayingCapable else { return }
+            self.transport?.send(.mediaCommand(cmd))
         }
     }
 
@@ -71,9 +89,11 @@ final class Session: ObservableObject {
 
     // MARK: - Session lifecycle (queue only)
 
-    private func begin(_ t: Transport, macName name: String?) {
+    private func begin(_ t: Transport, macName name: String?, nowPlaying: Bool) {
         transport = t
         live = false
+        nowPlayingCapable = nowPlaying
+        artwork.reset()
         link = LinkKeeper(now: iabNowMs(), pingImmediately: false)
         t.onPacket = { [weak self] p in self?.handle(p) }
         t.onClose = { [weak self, weak t] in
@@ -103,6 +123,9 @@ final class Session: ObservableObject {
             self.rttMs = nil
             self.lastError = nil
             self.audio.start()
+            if nowPlaying {
+                self.nowPlayingCenter.activate { [weak self] cmd in self?.sendMediaCommand(cmd) }
+            }
         }
 
         deviceName = UIDevice.current.name
@@ -132,6 +155,8 @@ final class Session: ObservableObject {
         encoder = nil
         playout = nil
         micWanted = false
+        nowPlayingCapable = false
+        artwork.reset()
         ui {
             self.audio.stop()
             self.phase = .idle
@@ -139,6 +164,9 @@ final class Session: ObservableObject {
             self.kind = nil
             self.rttMs = nil
             self.modeLabel = nil
+            self.nowPlayingCenter.deactivate()
+            self.nowPlaying = nil
+            self.nowPlayingArtwork = nil
         }
     }
 
@@ -180,8 +208,42 @@ final class Session: ObservableObject {
         case .bye:
             teardown(sendBye: false)
             ui { self.lastError = "Mac disconnected" }
+        case .nowPlaying:
+            guard nowPlayingCapable, let info = p.nowPlayingValue else { break }
+            perform(artwork.expect(info.artworkID, now: ProcessInfo.processInfo.systemUptime))
+            ui {
+                self.nowPlaying = info
+                self.nowPlayingAt = Date()
+                self.nowPlayingCenter.update(info)
+            }
+        case .artworkChunk:
+            guard nowPlayingCapable, let c = p.artworkChunkValue else { break }
+            perform(artwork.accept(c, now: ProcessInfo.processInfo.systemUptime))
+        case .mediaCommand:
+            break   // phone -> Mac only
         case .pairCommit, .pairKey, .pairReveal, .pairResult, .secHello, .secAccept, .secReject, .sealed:
             break   // handshake packets are consumed by PhoneLink before a session exists
+        }
+    }
+
+    /// Queue. Carries out an ArtworkReceiver decision: ask the Mac again, or show / hide the cover.
+    private func perform(_ action: ArtworkReceiver.Action) {
+        switch action {
+        case .none:
+            break
+        case .request(let id):
+            transport?.send(.mediaCommand(.requestArtwork(id)))
+        case .show(_, let jpeg):
+            let image = UIImage(data: jpeg)
+            ui {
+                self.nowPlayingArtwork = image
+                self.nowPlayingCenter.setArtwork(image)
+            }
+        case .hide:
+            ui {
+                self.nowPlayingArtwork = nil
+                self.nowPlayingCenter.setArtwork(nil)
+            }
         }
     }
 
@@ -218,6 +280,9 @@ final class Session: ObservableObject {
     private func onTick() {
         guard let t = transport else { return }
         let now = iabNowMs()
+
+        // (-1) Cover art: a cover that never completed is requested again once (see ArtworkReceiver).
+        perform(artwork.tick(now: ProcessInfo.processInfo.systemUptime))
 
         // (0) Hello retransmit: UDP can lose the first datagram. Resend once a second until the Mac
         // sends anything (max 5 retransmits).

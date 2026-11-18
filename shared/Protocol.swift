@@ -12,6 +12,8 @@ public enum IAB {
     public static let micChannels = 1                  // phone -> Mac
     public static let magic: UInt32 = 0x4941_4231      // "IAB1"
     public static let headerSize = 12
+    /// Capability bit (secHello / secAccept `caps`): this peer runs the now-playing feature.
+    public static let capNowPlaying: UInt32 = 1 << 0
 }
 
 public enum PacketType: UInt8 {
@@ -34,6 +36,11 @@ public enum PacketType: UInt8 {
     case secReject = 14   // Mac -> phone: u8 reason (1 = notPaired, 2 = versionMismatch) | u16 Mac version
     case sealed = 15      // either way: u64 counter | ChaCha20-Poly1305 (ciphertext ‖ 16-byte tag) of one inner Packet.
                           //   AAD = this packet's 12-byte outer header. Nonce = 4 zero bytes ‖ counter (BE).
+    // Now playing (capability IAB.capNowPlaying). Inner packets, so they travel only inside `sealed`.
+    // Layouts: see the "Now playing" section below.
+    case nowPlaying = 16     // Mac -> phone: the current media, or stopped
+    case artworkChunk = 17   // Mac -> phone: one piece of a JPEG cover
+    case mediaCommand = 18   // phone -> Mac: play/pause/next/previous/seek, or ask for the cover again
 }
 
 public enum PacketFlags {
@@ -102,6 +109,199 @@ public struct Packet: Equatable {
     public var modeMicNeeded: Bool? {
         guard type == .mode, payload.count >= 4 else { return nil }
         return payload[payload.startIndex + 3] & 0x01 != 0
+    }
+}
+
+// MARK: - Now playing (protocol v2, capability IAB.capNowPlaying). All integers and floats big-endian.
+//
+// nowPlaying (16), Mac -> phone:
+//   u8 state (0 stopped, 1 playing, 2 paused) | u8 source (0 generic, 1 Music, 2 Spotify)
+//   | f64 duration (s, 0 = unknown) | f64 elapsed (s, at send time) | u32 artworkID (0 = none)
+//   | u16 len + title | u16 len + artist | u16 len + album        (UTF-8, each cut to 200 bytes)
+// artworkChunk (17), Mac -> phone:
+//   u32 artworkID | u16 index | u16 count | bytes (1...900 per chunk; JPEG, max 300x300, quality 0.7)
+// mediaCommand (18), phone -> Mac:
+//   u8 cmd: 0 toggle, 1 play, 2 pause, 3 next, 4 previous (nothing more)
+//           5 seek + f64 position (s) | 6 requestArtwork + u32 artworkID
+
+public enum NowPlayingState: UInt8, Equatable {
+    case stopped = 0, playing = 1, paused = 2
+}
+
+public enum NowPlayingSource: UInt8, Equatable {
+    case generic = 0, music = 1, spotify = 2
+}
+
+public struct NowPlayingInfo: Equatable {
+    public var state: NowPlayingState
+    public var source: NowPlayingSource
+    public var duration: Double
+    public var elapsed: Double
+    public var artworkID: UInt32
+    public var title: String
+    public var artist: String
+    public var album: String
+
+    public init(state: NowPlayingState, source: NowPlayingSource, duration: Double, elapsed: Double,
+                artworkID: UInt32, title: String, artist: String, album: String) {
+        self.state = state; self.source = source; self.duration = duration; self.elapsed = elapsed
+        self.artworkID = artworkID; self.title = title; self.artist = artist; self.album = album
+    }
+}
+
+public struct ArtworkChunk: Equatable {
+    public var id: UInt32
+    public var index: UInt16
+    public var count: UInt16
+    public var bytes: Data
+
+    public init(id: UInt32, index: UInt16, count: UInt16, bytes: Data) {
+        self.id = id; self.index = index; self.count = count; self.bytes = bytes
+    }
+}
+
+public enum MediaCommand: Equatable {
+    case toggle, play, pause, next, previous
+    case seek(Double)            // seconds
+    case requestArtwork(UInt32)  // resend the cover with this artworkID
+}
+
+public enum NowPlayingWire {
+    public static let maxTextBytes = 200
+    public static let maxArtworkChunk = 900
+
+    /// UTF-8 of `s`, cut to at most `maxTextBytes` at a scalar boundary (never inside a multi-byte character).
+    public static func text(_ s: String) -> Data {
+        var out = Data()
+        for scalar in s.unicodeScalars {
+            let bytes = Data(String(scalar).utf8)
+            if out.count + bytes.count > maxTextBytes { break }
+            out.append(bytes)
+        }
+        return out
+    }
+}
+
+/// Bounds-checked big-endian reader. Every read returns nil instead of trapping on a short or hostile payload.
+struct WireReader {
+    private let d: Data
+    private var i: Int
+
+    init(_ d: Data) {
+        self.d = d
+        self.i = d.startIndex
+    }
+
+    private mutating func take(_ n: Int) -> Data? {
+        guard n >= 0, d.endIndex - i >= n else { return nil }
+        let out = Data(d[i..<(i + n)])
+        i += n
+        return out
+    }
+
+    private mutating func uint(_ n: Int) -> UInt64? {
+        guard let b = take(n) else { return nil }
+        return b.reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+    }
+
+    mutating func u8() -> UInt8? { uint(1).map { UInt8($0) } }
+    mutating func u16() -> UInt16? { uint(2).map { UInt16($0) } }
+    mutating func u32() -> UInt32? { uint(4).map { UInt32($0) } }
+    mutating func f64() -> Double? { uint(8).map { Double(bitPattern: $0) } }
+    mutating func bytes(_ n: Int) -> Data? { take(n) }
+    mutating func rest() -> Data { take(d.endIndex - i) ?? Data() }
+
+    /// u16 length, then that many UTF-8 bytes.
+    mutating func str16() -> String? {
+        guard let n = u16(), let b = take(Int(n)) else { return nil }
+        return String(decoding: b, as: UTF8.self)
+    }
+}
+
+extension Packet {
+    public static func nowPlaying(_ info: NowPlayingInfo) -> Packet {
+        var d = Data([info.state.rawValue, info.source.rawValue])
+        d.appendBE(info.duration.bitPattern)
+        d.appendBE(info.elapsed.bitPattern)
+        d.appendBE(info.artworkID)
+        for text in [info.title, info.artist, info.album] {
+            let t = NowPlayingWire.text(text)
+            d.appendBE(UInt16(t.count))
+            d.append(t)
+        }
+        return Packet(type: .nowPlaying, payload: d)
+    }
+
+    /// nil for a wrong type, a short payload, an unknown state or source, or a non-finite time.
+    public var nowPlayingValue: NowPlayingInfo? {
+        guard type == .nowPlaying else { return nil }
+        var r = WireReader(payload)
+        guard let st = r.u8(), let state = NowPlayingState(rawValue: st),
+              let so = r.u8(), let source = NowPlayingSource(rawValue: so),
+              let duration = r.f64(), let elapsed = r.f64(), let artworkID = r.u32(),
+              let title = r.str16(), let artist = r.str16(), let album = r.str16()
+        else { return nil }
+        guard duration.isFinite, elapsed.isFinite, duration >= 0, elapsed >= 0 else { return nil }
+        return NowPlayingInfo(state: state, source: source, duration: duration, elapsed: elapsed,
+                              artworkID: artworkID, title: title, artist: artist, album: album)
+    }
+
+    public static func artworkChunk(_ c: ArtworkChunk) -> Packet {
+        var d = Data()
+        d.appendBE(c.id)
+        d.appendBE(c.index)
+        d.appendBE(c.count)
+        d.append(c.bytes)
+        return Packet(type: .artworkChunk, payload: d)
+    }
+
+    /// nil when count is 0, index is out of range, or the chunk is empty or larger than 900 bytes.
+    public var artworkChunkValue: ArtworkChunk? {
+        guard type == .artworkChunk else { return nil }
+        var r = WireReader(payload)
+        guard let id = r.u32(), let index = r.u16(), let count = r.u16() else { return nil }
+        let bytes = r.rest()
+        guard count > 0, index < count, !bytes.isEmpty, bytes.count <= NowPlayingWire.maxArtworkChunk else { return nil }
+        return ArtworkChunk(id: id, index: index, count: count, bytes: bytes)
+    }
+
+    public static func mediaCommand(_ cmd: MediaCommand) -> Packet {
+        var d = Data()
+        switch cmd {
+        case .toggle: d.append(0)
+        case .play: d.append(1)
+        case .pause: d.append(2)
+        case .next: d.append(3)
+        case .previous: d.append(4)
+        case .seek(let position):
+            d.append(5)
+            d.appendBE(position.bitPattern)
+        case .requestArtwork(let id):
+            d.append(6)
+            d.appendBE(id)
+        }
+        return Packet(type: .mediaCommand, payload: d)
+    }
+
+    /// nil for an unknown command or a short payload; a seek position must be finite and not negative.
+    public var mediaCommandValue: MediaCommand? {
+        guard type == .mediaCommand else { return nil }
+        var r = WireReader(payload)
+        switch r.u8() {
+        case 0: return .toggle
+        case 1: return .play
+        case 2: return .pause
+        case 3: return .next
+        case 4: return .previous
+        case 5:
+            guard let p = r.f64(), p.isFinite, p >= 0 else { return nil }
+            return .seek(p)
+        case 6:
+            guard let id = r.u32() else { return nil }
+            return .requestArtwork(id)
+        default:
+            return nil
+        }
     }
 }
 

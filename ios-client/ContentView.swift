@@ -13,6 +13,13 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let np = session.nowPlaying, np.state != .stopped {
+                    Section {
+                        NowPlayingCard(info: np, artwork: session.nowPlayingArtwork, since: session.nowPlayingAt,
+                                       onCommand: session.sendMediaCommand)
+                    }
+                }
+
                 Section("Status") {
                     Text(statusText)
                     if let mode = session.modeLabel {

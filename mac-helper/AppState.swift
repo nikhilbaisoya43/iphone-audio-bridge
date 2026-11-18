@@ -35,12 +35,17 @@ final class AppState: ObservableObject {
     @Published private(set) var usingFallback = false
     /// The user pressed Disconnect: no new sessions (Wi-Fi or USB) until Reconnect or a cable re-attach.
     @Published private(set) var userDisconnected = false
+    /// A session with the now-playing capability is up (the panel shows the media-key permission line when needed).
+    @Published private(set) var nowPlayingActive = false
+    /// Accessibility is granted, so media keys can drive apps other than Music and Spotify.
+    @Published private(set) var mediaKeysTrusted = NowPlaying.mediaKeysTrusted
 
     private let deviceIO = DeviceIO()
     private let volume = VolumeSync()
     private let wifi = WiFiTransport()
     private let usb = USBMux()
     private let modePolicy = ModePolicy()
+    private let nowPlaying = NowPlaying()
     private var modeTimer: DispatchSourceTimer?
     private var session: Session?
     /// Link (handshake + sealed transport) that the active session runs on, and its paired phone.
@@ -137,6 +142,18 @@ final class AppState: ObservableObject {
             usbLog.error("launch at login \(on ? "register" : "unregister") failed: \(error.localizedDescription, privacy: .public)")
         }
         refreshLoginItem()
+    }
+
+    /// Re-reads the Accessibility state. The panel calls this when it opens.
+    func refreshPermissions() {
+        let trusted = NowPlaying.mediaKeysTrusted
+        if mediaKeysTrusted != trusted { mediaKeysTrusted = trusted }
+    }
+
+    /// Opens the system prompt for Accessibility (media keys).
+    func requestMediaKeysAccess() {
+        NowPlaying.requestMediaKeysAccess()
+        refreshPermissions()
     }
 
     /// Re-reads the login-item state from SMAppService. The menu calls this when it opens and after a toggle.
@@ -261,7 +278,7 @@ final class AppState: ObservableObject {
                 endSession(s, sendBye: false)
             }
         }
-        startSession(secure, remoteName: peer.name)
+        startSession(secure, remoteName: peer.name, nowPlayingCapable: secure.session.peerCaps & IAB.capNowPlaying != 0)
         if let s = session, s.transport === secure {
             sessionLink = link
             sessionPeerID = peer.id
@@ -308,7 +325,7 @@ final class AppState: ObservableObject {
         pairedPeers = pairings.allPeers()
     }
 
-    private func startSession(_ t: Transport, remoteName: String?) {
+    private func startSession(_ t: Transport, remoteName: String?, nowPlayingCapable: Bool) {
         let s = Session(transport: t, deviceIO: deviceIO)
         s.onEnd = { [weak self] sess, _ in
             guard let self = self, self.session === sess else { return }
@@ -326,6 +343,10 @@ final class AppState: ObservableObject {
             guard let self = self, self.session === sess else { return }
             self.setSendingAudio(on)
         }
+        s.onMediaCommand = { [weak self] sess, p in
+            guard let self = self, self.session === sess, let cmd = p.mediaCommandValue else { return }
+            self.nowPlaying.handle(cmd)
+        }
         let initial = modePolicy.begin()
         guard s.start(profile: initial, micNeeded: modePolicy.micNeeded) else {
             refuse(t)
@@ -338,6 +359,10 @@ final class AppState: ObservableObject {
         setMicNeeded(modePolicy.micNeeded)
         deviceIO.setDriverLatency(frames: initial.driverLatencyFrames)
         startModeTimer()
+        if nowPlayingCapable {
+            nowPlaying.start(sendingAudio: sendingAudio) { [weak s] p in s?.transport.send(p) }
+            setNowPlayingActive(true)
+        }
         usbLog.info("session start via \(t.kind, privacy: .public)")
         usbLog.info("profile -> \(initial.label.lowercased(), privacy: .public)")
     }
@@ -353,6 +378,8 @@ final class AppState: ObservableObject {
             setMicNeeded(false)
             setSendingAudio(false)
             usingFallback = false
+            nowPlaying.stop()
+            setNowPlayingActive(false)
             stopModeTimer()
             deviceIO.setDriverLatency(frames: LatencyProfile.call.driverLatencyFrames)
         }
@@ -370,6 +397,11 @@ final class AppState: ObservableObject {
 
     private func setSendingAudio(_ on: Bool) {
         if sendingAudio != on { sendingAudio = on }
+        nowPlaying.setSendingAudio(on)
+    }
+
+    private func setNowPlayingActive(_ on: Bool) {
+        if nowPlayingActive != on { nowPlayingActive = on }
     }
 
     // MARK: - Mode (Auto latency), main queue

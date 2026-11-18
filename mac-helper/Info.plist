@@ -22,6 +22,8 @@
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>MacAudioBridge reads the track playing in Music or Spotify and sends play, pause, next and previous commands, so your iPhone's lock screen can control it.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_iphoneaudio._udp</string>

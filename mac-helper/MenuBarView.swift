@@ -38,10 +38,14 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 300)
-        .onAppear { state.refreshLoginItem() }
-        // The panel is a window: it becomes key each time it opens, so the login-item state is re-read then.
+        .onAppear {
+            state.refreshLoginItem()
+            state.refreshPermissions()
+        }
+        // The panel is a window: it becomes key each time it opens, so the login-item and permission state is re-read then.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             state.refreshLoginItem()
+            state.refreshPermissions()
         }
     }
 
@@ -246,6 +250,14 @@ struct MenuBarView: View {
                 set: { state.setLaunchAtLogin($0) }
             ))
             .toggleStyle(.switch)
+            if state.nowPlayingActive && !state.mediaKeysTrusted {
+                Text("Media keys for other apps need Accessibility. Music and Spotify work without it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Allow Accessibility for media keys") { state.requestMediaKeysAccess() }
+                    .controlSize(.small)
+            }
             if state.loginNeedsApproval {
                 Text("Approve in System Settings → Login Items")
                     .font(.caption)
