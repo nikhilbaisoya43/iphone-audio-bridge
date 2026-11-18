@@ -7,10 +7,13 @@ cd "$(dirname "$0")/.."
 [ -f .dev.env ] && source .dev.env
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 DD=build/dd; SIGN=(DEVELOPMENT_TEAM="${TEAM:-}" -allowProvisioningUpdates)
-quiet() { grep -E "error:|warning: .*\.(swift|cpp|h):|BUILD (SUCCEEDED|FAILED)" || true; }
+# Run xcodebuild, show only errors/our warnings/result, and FAIL the script if the build failed.
+xb() { local log=build/last_$1.log; shift; mkdir -p build; xcodebuild "$@" >"$log" 2>&1; local rc=$?
+       grep -E "error:|warning: .*\.(swift|cpp|h):|BUILD (SUCCEEDED|FAILED)" "$log" || true
+       [ $rc -eq 0 ] || { echo "build failed (rc=$rc), full log: $log"; return 1; }; }
 
-mac()    { xcodegen generate >/dev/null; xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme MacAudioBridge -configuration Release -derivedDataPath $DD "${SIGN[@]}" build 2>&1 | quiet; }
-ios()    { xcodegen generate >/dev/null; xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme iPhoneAudioClient -configuration Debug -destination generic/platform=iOS -derivedDataPath $DD "${SIGN[@]}" build 2>&1 | quiet; }
+mac()    { xcodegen generate >/dev/null; xb mac -project iPhoneAudioBridge.xcodeproj -scheme MacAudioBridge -configuration Release -derivedDataPath $DD "${SIGN[@]}" build; }
+ios()    { xcodegen generate >/dev/null; xb ios -project iPhoneAudioBridge.xcodeproj -scheme iPhoneAudioClient -configuration Debug -destination generic/platform=iOS -derivedDataPath $DD "${SIGN[@]}" build; }
 driver() { [ -d build/driver ] || cmake -S driver -B build/driver -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_SYSROOT="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" >/dev/null
            cmake --build build/driver 2>&1 | grep -E "driver/src.*(warning|error)|Built target iPhoneAudio$" || true; }
 install_ios() { : "${DEVICE:?set DEVICE in .dev.env}"; xcrun devicectl device install app --device "$DEVICE" $DD/Build/Products/Debug-iphoneos/iPhoneAudioClient.app 2>&1 | grep -E "App installed|rror|locked" | head -3; }

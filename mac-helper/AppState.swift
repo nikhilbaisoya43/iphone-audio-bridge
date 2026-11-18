@@ -39,6 +39,12 @@ final class AppState: ObservableObject {
     @Published private(set) var nowPlayingActive = false
     /// Accessibility is granted, so media keys can drive apps other than Music and Spotify.
     @Published private(set) var mediaKeysTrusted = NowPlaying.mediaKeysTrusted
+    /// Stored choice for Mac apps' mic (Ask / iPhone / This Mac). Applies at each session start.
+    @Published private(set) var micChoice: MicChoice
+    /// Stored choice for playback (iPhone / This Mac).
+    @Published private(set) var speakerChoice: SpeakerChoice
+    /// The session is waiting for the user's Yes / No on the mic question (panel card and notification).
+    @Published private(set) var micQuestion = false
 
     private let deviceIO = DeviceIO()
     private let volume = VolumeSync()
@@ -46,6 +52,8 @@ final class AppState: ObservableObject {
     private let usb = USBMux()
     private let modePolicy = ModePolicy()
     private let nowPlaying = NowPlaying()
+    private let systemDefaults = SystemDefaults()
+    private let micNotifier = MicQuestionNotifier()
     private var modeTimer: DispatchSourceTimer?
     private var session: Session?
     /// Link (handshake + sealed transport) that the active session runs on, and its paired phone.
@@ -77,6 +85,10 @@ final class AppState: ObservableObject {
             }
         }
         latencyChoice = modePolicy.choice
+        micChoice = UserDefaults.standard.string(forKey: "micChoice").flatMap(MicChoice.init(rawValue:)) ?? .ask
+        speakerChoice = UserDefaults.standard.string(forKey: "speakerChoice").flatMap(SpeakerChoice.init(rawValue:)) ?? .iPhone
+        micNotifier.install()
+        micNotifier.onAnswer = { [weak self] useiPhone in self?.answerMicQuestion(useiPhone: useiPhone, remember: false) }
         refreshLoginItem()
 
         volume.onChange = { [weak self] v in self?.session?.sendVolume(v) }
@@ -147,7 +159,41 @@ final class AppState: ObservableObject {
     /// Re-reads the Accessibility state. The panel calls this when it opens.
     func refreshPermissions() {
         let trusted = NowPlaying.mediaKeysTrusted
-        if mediaKeysTrusted != trusted { mediaKeysTrusted = trusted }
+        guard mediaKeysTrusted != trusted else { return }
+        mediaKeysTrusted = trusted
+        nowPlaying.accessibilityChanged()     // window titles start (or stop) for generic audio
+    }
+
+    /// Mic for Mac apps / Speaker choices. Saved at once; a running session applies them now.
+    func setMicChoice(_ c: MicChoice) {
+        UserDefaults.standard.set(c.rawValue, forKey: "micChoice")
+        micChoice = c
+        systemDefaults.setChoices(mic: c, speaker: speakerChoice)
+        refreshMicQuestion()
+    }
+
+    func setSpeakerChoice(_ c: SpeakerChoice) {
+        UserDefaults.standard.set(c.rawValue, forKey: "speakerChoice")
+        speakerChoice = c
+        systemDefaults.setChoices(mic: micChoice, speaker: c)
+    }
+
+    /// Yes = iPhone mic, No = this Mac's mic. `remember` stores the answer as the new Mic choice.
+    func answerMicQuestion(useiPhone: Bool, remember: Bool) {
+        guard systemDefaults.isAsking else { return }
+        let answer: MicChoice = useiPhone ? .iPhone : .thisMac
+        systemDefaults.answerMic(answer)          // first: the answer must apply even though it also becomes the choice
+        if remember {
+            UserDefaults.standard.set(answer.rawValue, forKey: "micChoice")
+            micChoice = answer
+        }
+        micNotifier.clear()
+        refreshMicQuestion()
+    }
+
+    private func refreshMicQuestion() {
+        let asking = systemDefaults.isAsking
+        if micQuestion != asking { micQuestion = asking }
     }
 
     /// Opens the system prompt for Accessibility (media keys).
@@ -345,12 +391,23 @@ final class AppState: ObservableObject {
         }
         s.onMediaCommand = { [weak self] sess, p in
             guard let self = self, self.session === sess, let cmd = p.mediaCommandValue else { return }
-            self.nowPlaying.handle(cmd)
+            if case .setVolume(let level) = cmd {
+                self.volume.set(Float(level))
+            } else {
+                self.nowPlaying.handle(cmd)
+            }
         }
+        // Remembers the system defaults before the public device is shown (s.start shows it).
+        systemDefaults.begin(mic: micChoice, speaker: speakerChoice)
         let initial = modePolicy.begin()
         guard s.start(profile: initial, micNeeded: modePolicy.micNeeded) else {
+            systemDefaults.end()
             refuse(t)
             return
+        }
+        refreshMicQuestion()
+        if systemDefaults.isAsking {
+            micNotifier.ask(deviceName: remoteName ?? "iPhone")
         }
         session = s
         usingFallback = s.usesIOProcFallback
@@ -378,6 +435,9 @@ final class AppState: ObservableObject {
             setMicNeeded(false)
             setSendingAudio(false)
             usingFallback = false
+            systemDefaults.end()          // before the public device goes away (s.stop)
+            micNotifier.clear()
+            refreshMicQuestion()
             nowPlaying.stop()
             setNowPlayingActive(false)
             stopModeTimer()
@@ -453,6 +513,7 @@ final class AppState: ObservableObject {
         usb.setDriverMissing(!installed)
         volume.refresh()
         deviceIO.devicesChanged()
+        systemDefaults.devicesChanged()
         guard let s = session else { return }
         if !installed {
             endSession(s, sendBye: false)

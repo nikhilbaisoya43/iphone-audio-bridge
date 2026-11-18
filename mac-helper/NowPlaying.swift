@@ -46,12 +46,24 @@ final class NowPlaying {
     /// What the phone shows for Mac audio: the app behind it, or the plain fallback.
     private struct Generic {
         let key: String          // app bundle path, "" for the fallback
-        let title: String
-        let artist: String
-        let album: String
+        let appName: String      // "" for the fallback
+        var pid: pid_t          // the app's main process, 0 if not running
+        let macName: String
+        var observed: Bool      // the window title is watched (Accessibility granted and pid known)
+        var windowTitle: String? // cleaned title of the focused window, nil until read
         let cover: Cover?
 
-        static let fallback = Generic(key: "", title: "Playing on Mac", artist: "", album: "", cover: nil)
+        static let fallback = Generic(key: "", appName: "", pid: 0, macName: "", observed: false,
+                                      windowTitle: nil, cover: nil)
+
+        /// Title / artist / album on the phone. Observed: the window title, then the app name as artist.
+        /// Not observed: the app name as title. The album says which Mac it plays on.
+        var texts: (title: String, artist: String, album: String) {
+            if appName.isEmpty { return ("Playing on Mac", "", "") }
+            let album = "on \(macName)"
+            if observed { return (windowTitle ?? appName, appName, album) }
+            return (appName, "", album)
+        }
     }
 
     /// Same value as DeviceIO.publicUID and the driver's kPublicDeviceUID.
@@ -71,6 +83,12 @@ final class NowPlaying {
     private var processListBlock: AudioObjectPropertyListenerBlock?
     private var heartbeat: DispatchSourceTimer?
     private let scripts = DispatchQueue(label: "nowplaying.applescript")
+    /// Window title of the generic app. Exists only while Mac audio flows (see leaveGeneric).
+    private lazy var windowTitles: WindowTitleWatcher = {
+        let w = WindowTitleWatcher()
+        w.onTitle = { [weak self] raw in self?.windowTitleChanged(raw) }
+        return w
+    }()
 
     // MARK: - Session lifecycle (main queue)
 
@@ -194,8 +212,9 @@ final class NowPlaying {
         if let p = playing { return (info(for: p, now: now), p) }
         if sendingAudio {
             let g = generic ?? Generic.fallback
+            let t = g.texts
             return (NowPlayingInfo(state: .playing, source: .generic, duration: 0, elapsed: 0,
-                                   artworkID: g.cover?.id ?? 0, title: g.title, artist: g.artist, album: g.album), nil)
+                                   artworkID: g.cover?.id ?? 0, title: t.title, artist: t.artist, album: t.album), nil)
         }
         if let p = players.values.filter({ $0.state == .paused }).max(by: { $0.at < $1.at }) {
             return (info(for: p, now: now), p)
@@ -304,29 +323,57 @@ final class NowPlaying {
 
     private func leaveGeneric() {
         removeProcessListListener()
+        windowTitles.stop()
         generic = nil
     }
 
     /// Core Audio reads and one icon render. Runs on a change of the Mac audio episode only, never on a timer.
-    /// The icon is rendered again only when the app changes.
+    /// The icon is rendered again only when the app changes. The window title is watched while the app is known.
     private func loadGeneric() {
-        let owner = "Playing on \(Host.current().localizedName ?? "Mac")"
+        let macName = Host.current().localizedName ?? "Mac"
         if #available(macOS 14.4, *) {
             let me = getpid()
             let ordered = AudioProcessPick.ordered(AudioProcesses.candidates().filter { $0.pid != me },
                                                    publicUID: NowPlaying.publicUID)
             for c in ordered {
                 guard let url = NowPlaying.appURL(for: c) else { continue }
-                if generic?.key == url.path { return }
-                generic = Generic(key: url.path, title: NowPlaying.displayName(url), artist: owner, album: owner,
+                let pid = NowPlaying.mainPID(of: url)
+                let observed = pid > 0 && WindowTitleWatcher.trusted
+                if generic?.key == url.path {
+                    // Same app: keep the cover, but follow a restarted process.
+                    generic?.pid = pid
+                    generic?.observed = observed
+                    watchWindowTitle(pid: observed ? pid : 0)
+                    return
+                }
+                generic = Generic(key: url.path, appName: NowPlaying.displayName(url), pid: pid, macName: macName,
+                                  observed: observed, windowTitle: nil,
                                   cover: makeCover(key: url.path, NowPlaying.iconJPEG(url)))
+                watchWindowTitle(pid: observed ? pid : 0)
                 return
             }
         }
         // Older macOS, or no app found: the plain title with the Audio Bridge icon.
+        watchWindowTitle(pid: 0)
         if generic?.key == "" { return }
-        generic = Generic(key: "", title: "Playing on Mac", artist: "", album: "",
+        generic = Generic(key: "", appName: "", pid: 0, macName: macName, observed: false, windowTitle: nil,
                           cover: makeCover(key: "", NowPlaying.iconJPEG(Bundle.main.bundleURL)))
+    }
+
+    /// pid 0 stops the watch. Otherwise the watcher follows that app's focused window.
+    private func watchWindowTitle(pid: pid_t) {
+        if pid > 0 { windowTitles.start(pid: pid) } else { windowTitles.stop() }
+    }
+
+    /// Main queue. The debounced focused-window title (raw), cleaned of the browser's app-name suffix.
+    private func windowTitleChanged(_ raw: String?) {
+        guard isActive, var g = generic, g.observed else { return }
+        let names = [g.appName, g.appName.replacingOccurrences(of: " Browser", with: "")]
+        let cleaned = WindowTitleText.clean(raw, appNames: names)
+        guard g.windowTitle != cleaned else { return }
+        g.windowTitle = cleaned
+        generic = g
+        refresh()
     }
 
     private func makeCover(key: String, _ jpeg: Data?) -> Cover? {
@@ -353,18 +400,34 @@ final class NowPlaying {
     }
 
     /// The app behind a Core Audio process: its bundle ID first. Browser and media helper processes have no app of
-    /// their own, so their parent processes are checked too.
+    /// their own, so their parent processes are checked too. Helper bundles nested inside an app resolve to that app.
     private static func appURL(for c: AudioProcessPick.Candidate) -> URL? {
         if let bid = c.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
-            return url
+            return outermostApp(url)
         }
         var pid = c.pid
         for _ in 0..<8 {
-            if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL { return url }
+            if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL { return outermostApp(url) }
             guard let parent = parentPID(of: pid), parent > 1, parent != pid else { return nil }
             pid = parent
         }
         return nil
+    }
+
+    /// "/Applications/Brave Browser.app/Contents/Frameworks/.../Brave Browser Helper.app" -> "/Applications/Brave Browser.app".
+    static func outermostApp(_ url: URL) -> URL {
+        let parts = url.pathComponents
+        guard let i = parts.firstIndex(where: { $0.hasSuffix(".app") }), i >= 1 else { return url }
+        return URL(fileURLWithPath: "/" + parts[1...i].joined(separator: "/"), isDirectory: true)
+    }
+
+    /// The main process of the app at `url` (0 when it is not running).
+    private static func mainPID(of url: URL) -> pid_t {
+        let target = url.standardizedFileURL.path.trimmingCharacters(in: ["/"])
+        let app = NSWorkspace.shared.runningApplications.first {
+            $0.bundleURL.map { $0.standardizedFileURL.path.trimmingCharacters(in: ["/"]) == target } ?? false
+        }
+        return app?.processIdentifier ?? 0
     }
 
     private static func parentPID(of pid: pid_t) -> pid_t? {
@@ -431,6 +494,12 @@ final class NowPlaying {
 
     // MARK: - Commands from the phone (main queue)
 
+    /// Permission changed (Accessibility). Re-reads the generic app so window titles start or stop.
+    func accessibilityChanged() {
+        guard isActive, sendingAudio else { return }
+        processListChanged()
+    }
+
     func handle(_ cmd: MediaCommand) {
         guard isActive else { return }
         switch cmd {
@@ -439,6 +508,8 @@ final class NowPlaying {
                 coverSent = c.id
                 sendCover(c)
             }
+        case .setVolume:
+            return      // the Mac's output volume is handled by AppState (VolumeSync), not here
         case .toggle, .play, .pause, .next, .previous, .seek:
             let (info, _) = resolve(now: ProcessInfo.processInfo.systemUptime)
             if info.source == .music || info.source == .spotify {
@@ -525,7 +596,7 @@ final class NowPlaying {
         case .next: return "next track"
         case .previous: return "previous track"
         case .seek(let p): return String(format: "set player position to %.3f", p)
-        case .requestArtwork: return nil
+        case .requestArtwork, .setVolume: return nil
         }
     }
 

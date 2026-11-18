@@ -33,6 +33,24 @@ final class VolumeSync {
         listener = nil
     }
 
+    /// Sets the public device's output volume (0...1) and reports it at once. Main queue.
+    /// Uses the main element when it is writable, otherwise the left and right channels. Other devices are untouched.
+    func set(_ level: Float) {
+        guard let dev = device else { return }
+        let v = Float32(min(max(level, 0), 1))
+        let main = HAL.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput,
+                               element: kAudioObjectPropertyElementMain)
+        if HAL.isSettable(dev, main) {
+            HAL.set(dev, main, value: v)
+        } else {
+            for element in [AudioObjectPropertyElement(1), AudioObjectPropertyElement(2)] {
+                let a = HAL.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
+                if HAL.isSettable(dev, a) { HAL.set(dev, a, value: v) }
+            }
+        }
+        emit()
+    }
+
     private func emit() {
         guard let dev = device, let v = HAL.value(dev, address, initial: Float32(0)) else { return }
         onChange?(v)

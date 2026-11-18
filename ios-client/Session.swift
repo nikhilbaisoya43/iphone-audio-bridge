@@ -50,6 +50,12 @@ final class Session: ObservableObject {
     private var lastHelloMs: UInt32 = 0
     private var nowPlayingCapable = false   // the Mac's secAccept/secHello caps include capNowPlaying
     private let artwork = ArtworkReceiver() // cover reassembly and its one-time re-request
+    // Volume sent to the Mac: at most one setVolume per 100 ms, and the last value is always sent (queue).
+    private var volumeSentMs: UInt32 = 0
+    private var volumePending: Double?
+    private var volumeFlush: DispatchWorkItem?
+    /// When the slider last moved (main). Mac echoes that arrive while the user is still dragging are ignored.
+    private var localVolumeAt = Date.distantPast
 
     // MARK: - Public (any thread for connect/disconnect; main for setVolume)
 
@@ -81,10 +87,13 @@ final class Session: ObservableObject {
         queue.async { self.teardown(sendBye: true) }
     }
 
-    /// Local gain only. The Mac's next .volume packet overrides it.
+    /// Main queue. Sets the local gain at once and sends the level to the Mac (throttled, see sendVolume).
+    /// The Mac applies it to its output volume and echoes .volume, which then sets the gain as well.
     func setVolume(_ v: Float) {
         volume = v
         audio.gain = v
+        localVolumeAt = Date()
+        queue.async { self.sendVolume(Double(v)) }
     }
 
     // MARK: - Session lifecycle (queue only)
@@ -140,6 +149,9 @@ final class Session: ObservableObject {
         timer?.cancel()
         timer = nil
         live = false
+        volumeFlush?.cancel()
+        volumeFlush = nil
+        volumePending = nil
         if let t = transport {
             transport = nil
             t.onPacket = nil
@@ -193,6 +205,8 @@ final class Session: ObservableObject {
         case .volume:
             if let v = p.volumeValue {
                 ui {
+                    // An echo of a slider move still in progress would make the slider jump back: ignore it for 0.5 s.
+                    guard Date().timeIntervalSince(self.localVolumeAt) > 0.5 else { return }
                     self.volume = v
                     self.audio.gain = v
                 }
@@ -224,6 +238,32 @@ final class Session: ObservableObject {
         case .pairCommit, .pairKey, .pairReveal, .pairResult, .secHello, .secAccept, .secReject, .sealed:
             break   // handshake packets are consumed by PhoneLink before a session exists
         }
+    }
+
+    /// Queue. At most one setVolume per 100 ms; a value that arrives inside the window is sent when it closes.
+    private func sendVolume(_ v: Double) {
+        let now = iabNowMs()
+        if now &- volumeSentMs >= 100 {
+            volumeSentMs = now
+            volumeFlush?.cancel()
+            volumeFlush = nil
+            volumePending = nil
+            transport?.send(.mediaCommand(.setVolume(v)))
+            return
+        }
+        volumePending = v
+        guard volumeFlush == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.flushVolume() }
+        volumeFlush = work
+        queue.asyncAfter(deadline: .now() + 0.1, execute: work)
+    }
+
+    private func flushVolume() {
+        volumeFlush = nil
+        guard let v = volumePending else { return }
+        volumePending = nil
+        volumeSentMs = iabNowMs()
+        transport?.send(.mediaCommand(.setVolume(v)))
     }
 
     /// Queue. Carries out an ArtworkReceiver decision: ask the Mac again, or show / hide the cover.

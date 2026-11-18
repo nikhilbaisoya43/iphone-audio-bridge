@@ -13,10 +13,13 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
-                if let np = session.nowPlaying, np.state != .stopped {
+                if let np = session.nowPlaying, cardShown {
                     Section {
                         NowPlayingCard(info: np, artwork: session.nowPlayingArtwork, since: session.nowPlayingAt,
-                                       onCommand: session.sendMediaCommand)
+                                       volume: session.volume, onCommand: session.sendMediaCommand,
+                                       onVolume: session.setVolume)
+                            .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+                            .listRowBackground(Color.clear)
                     }
                 }
 
@@ -51,12 +54,15 @@ struct ContentView: View {
                     }
                 }
 
-                Section("Volume") {
-                    Slider(
-                        value: Binding(
-                            get: { Double(session.volume) },
-                            set: { session.setVolume(Float($0)) }),
-                        in: 0...1)
+                // The card carries its own volume slider while it is shown.
+                if !cardShown {
+                    Section("Volume") {
+                        Slider(
+                            value: Binding(
+                                get: { Double(session.volume) },
+                                set: { session.setVolume(Float($0)) }),
+                            in: 0...1)
+                    }
                 }
 
                 Section {
@@ -104,6 +110,12 @@ struct ContentView: View {
                 })
             }
         }
+    }
+
+    /// The Now Playing card is shown while the Mac reports something playing or paused.
+    private var cardShown: Bool {
+        guard let np = session.nowPlaying else { return false }
+        return np.state != .stopped
     }
 
     private func pairedPeer(named name: String) -> PairedPeer? {

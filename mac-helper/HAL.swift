@@ -22,6 +22,22 @@ enum HAL {
         return st == noErr ? v : nil
     }
 
+    /// Writes a plain value (UInt32, Float32, AudioObjectID, ...). Returns the status.
+    @discardableResult
+    static func set<T>(_ object: AudioObjectID, _ a: AudioObjectPropertyAddress, value: T) -> OSStatus {
+        var a = a, v = value
+        return withUnsafeBytes(of: &v) { raw in
+            AudioObjectSetPropertyData(object, &a, 0, nil, UInt32(MemoryLayout<T>.size), raw.baseAddress!)
+        }
+    }
+
+    /// True when the property exists and its value can be written.
+    static func isSettable(_ object: AudioObjectID, _ a: AudioObjectPropertyAddress) -> Bool {
+        var a = a
+        var settable: DarwinBoolean = false
+        return AudioObjectHasProperty(object, &a) && AudioObjectIsPropertySettable(object, &a, &settable) == noErr && settable.boolValue
+    }
+
     /// A +1 CF object from the driver (CFString or CFData); the caller takes ownership. Status is kept for logging.
     static func retained<T: AnyObject>(_ object: AudioObjectID, _ a: AudioObjectPropertyAddress) -> (status: OSStatus, value: T?) {
         var a = a, ref: Unmanaged<T>?

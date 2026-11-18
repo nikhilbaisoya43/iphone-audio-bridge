@@ -104,17 +104,65 @@ do {
     check(Packet(type: .artworkChunk, payload: Data([0, 0, 0, 1, 0, 0])).artworkChunkValue == nil,
           "artworkChunk with no bytes is rejected")
 
-    let cmds: [MediaCommand] = [.toggle, .play, .pause, .next, .previous, .seek(215.5), .seek(0), .requestArtwork(0xDEAD_BEEF)]
+    let cmds: [MediaCommand] = [.toggle, .play, .pause, .next, .previous, .seek(215.5), .seek(0), .requestArtwork(0xDEAD_BEEF),
+                                .setVolume(0), .setVolume(0.42), .setVolume(1)]
     for c in cmds {
         check(wire(.mediaCommand(c))?.mediaCommandValue == c, "mediaCommand round-trip \(c)")
     }
-    check(Packet(type: .mediaCommand, payload: Data([7])).mediaCommandValue == nil, "unknown mediaCommand code is rejected")
+    check(Packet(type: .mediaCommand, payload: Data([9])).mediaCommandValue == nil, "unknown mediaCommand code is rejected")
+    check(Packet(type: .mediaCommand, payload: Data([7])).mediaCommandValue == nil, "setVolume without its level is rejected")
     check(Packet(type: .mediaCommand, payload: Data([5, 0, 0])).mediaCommandValue == nil, "short seek payload is rejected")
     check(Packet(type: .mediaCommand, payload: Packet.mediaCommand(.seek(-1)).payload).mediaCommandValue == nil,
           "negative seek is rejected")
     check(Packet(type: .mediaCommand, payload: Packet.mediaCommand(.seek(.nan)).payload).mediaCommandValue == nil,
           "NaN seek is rejected")
     check(Packet(type: .mediaCommand, payload: Data([6, 0])).mediaCommandValue == nil, "short requestArtwork payload is rejected")
+}
+
+// MARK: (A) setVolume (mediaCommand code 7): encode, decode, clamp
+
+do {
+    check(Packet.mediaCommand(.setVolume(0.42)).payload.first == 7 && Packet.mediaCommand(.setVolume(0.42)).payload.count == 9,
+          "setVolume encodes as code 7 + one f64 (9 bytes)")
+    check(wire(.mediaCommand(.setVolume(1.7)))?.mediaCommandValue == .setVolume(1), "setVolume above 1 is clamped to 1 on encode")
+    check(wire(.mediaCommand(.setVolume(-0.3)))?.mediaCommandValue == .setVolume(0), "setVolume below 0 is clamped to 0 on encode")
+    check(wire(.mediaCommand(.setVolume(.nan)))?.mediaCommandValue == .setVolume(0), "setVolume NaN encodes as 0, never as NaN")
+    var hostile = Data([7])
+    hostile.appendBE(Double(2.5).bitPattern)
+    check(Packet(type: .mediaCommand, payload: hostile).mediaCommandValue == .setVolume(1), "setVolume decode clamps 2.5 to 1")
+    var nanPayload = Data([7])
+    nanPayload.appendBE(Double.nan.bitPattern)
+    check(Packet(type: .mediaCommand, payload: nanPayload).mediaCommandValue == nil, "setVolume decode rejects NaN")
+    var infPayload = Data([7])
+    infPayload.appendBE(Double.infinity.bitPattern)
+    check(Packet(type: .mediaCommand, payload: infPayload).mediaCommandValue == nil, "setVolume decode rejects infinity")
+    check(Packet(type: .mediaCommand, payload: Data([7, 0, 0, 0])).mediaCommandValue == nil, "short setVolume payload is rejected")
+    check(clampedVolume(0.5) == 0.5 && clampedVolume(-1) == 0 && clampedVolume(9) == 1 && clampedVolume(.infinity) == 0,
+          "clampedVolume: in range kept, out of range clamped, infinity to 0")
+}
+
+// MARK: (A2) Window title cleaning (pure text rule for generic audio)
+
+do {
+    check(WindowTitleText.clean("Joganiyan - YouTube - Brave", appNames: ["Brave Browser", "Brave"]) == "Joganiyan - YouTube",
+          "browser suffix ' - Brave' is removed")
+    check(WindowTitleText.clean("Inbox - Google Chrome", appNames: ["Google Chrome"]) == "Inbox", "Chrome suffix removed")
+    check(WindowTitleText.clean("Docs — Safari", appNames: ["Safari"]) == "Docs", "em dash separator is removed too")
+    check(WindowTitleText.clean("Brave", appNames: ["Brave"]) == "Brave", "a title that is only the app name is kept")
+    check(WindowTitleText.clean("Song - Other App", appNames: ["Brave"]) == "Song - Other App", "other suffixes are kept")
+    check(WindowTitleText.clean("  Padded  ", appNames: []) == "Padded", "whitespace is trimmed")
+    check(WindowTitleText.clean("", appNames: ["Brave"]) == nil && WindowTitleText.clean("   ", appNames: []) == nil
+          && WindowTitleText.clean(nil, appNames: []) == nil, "empty, blank and missing titles give nil")
+    check(WindowTitleText.clean("Hi - Brave Browser", appNames: ["Brave Browser"]) == "Hi", "full app name suffix removed")
+}
+
+// MARK: (A2) Outermost app bundle (helper processes resolve to the app they live in)
+
+do {
+    let helper = URL(fileURLWithPath: "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Framework.framework/Helpers/Brave Browser Helper (Renderer).app")
+    check(NowPlaying.outermostApp(helper).path == "/Applications/Brave Browser.app", "a nested helper bundle resolves to its outer app")
+    let plain = URL(fileURLWithPath: "/Applications/Safari.app")
+    check(NowPlaying.outermostApp(plain).path == "/Applications/Safari.app", "a plain app bundle is unchanged")
 }
 
 // MARK: (A) Framing and unknown types (an old peer must just drop what it does not know)

@@ -12,6 +12,7 @@ struct MenuBarView: View {
     @State private var renamingID: Data?
     @State private var renameDraft = ""
     @State private var forgetID: Data?
+    @State private var rememberMic = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -20,9 +21,18 @@ struct MenuBarView: View {
                 Divider()
             }
 
+            if state.micQuestion {
+                micQuestionCard
+                Divider()
+            }
+
             statusCard
 
             modeSection
+
+            Divider()
+
+            audioSection
 
             Divider()
 
@@ -163,6 +173,65 @@ struct MenuBarView: View {
         return "\(p.label) · ≈\(p.bufferMs) ms"
     }
 
+    // MARK: - Mic and speaker choice
+
+    /// Shown while a session waits for Yes / No (the same question is a notification).
+    private var micQuestionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Use iPhone mic for Mac apps?")
+                .font(.headline)
+                .lineLimit(2)
+            HStack {
+                Toggle("Remember", isOn: $rememberMic)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+            HStack {
+                Button("No") { state.answerMicQuestion(useiPhone: false, remember: rememberMic) }
+                Spacer()
+                Button("Yes") { state.answerMicQuestion(useiPhone: true, remember: rememberMic) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// Which device the Mac uses for Mac apps' mic and for playback while the iPhone is connected.
+    private var audioSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Mic for Mac apps")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("Mic for Mac apps", selection: Binding(
+                get: { state.micChoice },
+                set: { state.setMicChoice($0) }
+            )) {
+                Text("Ask").tag(MicChoice.ask)
+                Text("iPhone").tag(MicChoice.iPhone)
+                Text("This Mac").tag(MicChoice.thisMac)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text("Speaker")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+            Picker("Speaker", selection: Binding(
+                get: { state.speakerChoice },
+                set: { state.setSpeakerChoice($0) }
+            )) {
+                Text("iPhone").tag(SpeakerChoice.iPhone)
+                Text("This Mac").tag(SpeakerChoice.thisMac)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+
     // MARK: - Paired iPhones
 
     private var pairedSection: some View {
@@ -251,7 +320,7 @@ struct MenuBarView: View {
             ))
             .toggleStyle(.switch)
             if state.nowPlayingActive && !state.mediaKeysTrusted {
-                Text("Media keys for other apps need Accessibility. Music and Spotify work without it.")
+                Text("Window titles and media keys for other apps need Accessibility. Music and Spotify work without it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

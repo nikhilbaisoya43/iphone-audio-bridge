@@ -123,6 +123,8 @@ public struct Packet: Equatable {
 // mediaCommand (18), phone -> Mac:
 //   u8 cmd: 0 toggle, 1 play, 2 pause, 3 next, 4 previous (nothing more)
 //           5 seek + f64 position (s) | 6 requestArtwork + u32 artworkID
+//           7 setVolume + f64 level (0...1, the Mac's output volume of the public device)
+//         Old Macs decode code 7 as "unknown" and ignore it; the phone's own gain still moves at once.
 
 public enum NowPlayingState: UInt8, Equatable {
     case stopped = 0, playing = 1, paused = 2
@@ -164,6 +166,7 @@ public enum MediaCommand: Equatable {
     case toggle, play, pause, next, previous
     case seek(Double)            // seconds
     case requestArtwork(UInt32)  // resend the cover with this artworkID
+    case setVolume(Double)       // Mac output volume, 0...1 (clamped on encode and on decode)
 }
 
 public enum NowPlayingWire {
@@ -279,11 +282,15 @@ extension Packet {
         case .requestArtwork(let id):
             d.append(6)
             d.appendBE(id)
+        case .setVolume(let level):
+            d.append(7)
+            d.appendBE(clampedVolume(level).bitPattern)
         }
         return Packet(type: .mediaCommand, payload: d)
     }
 
-    /// nil for an unknown command or a short payload; a seek position must be finite and not negative.
+    /// nil for an unknown command or a short payload; a seek position must be finite and not negative;
+    /// a volume must be finite (out-of-range values are clamped to 0...1).
     public var mediaCommandValue: MediaCommand? {
         guard type == .mediaCommand else { return nil }
         var r = WireReader(payload)
@@ -299,10 +306,19 @@ extension Packet {
         case 6:
             guard let id = r.u32() else { return nil }
             return .requestArtwork(id)
+        case 7:
+            guard let v = r.f64(), v.isFinite else { return nil }
+            return .setVolume(clampedVolume(v))
         default:
             return nil
         }
     }
+}
+
+/// 0...1. Non-finite input maps to 0 (callers that decode drop non-finite values before this).
+public func clampedVolume(_ v: Double) -> Double {
+    guard v.isFinite else { return 0 }
+    return min(max(v, 0), 1)
 }
 
 /// Length-prefix framing for stream transports (USB/TCP).

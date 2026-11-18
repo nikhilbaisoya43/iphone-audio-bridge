@@ -335,13 +335,13 @@ final class AudioEngine: ObservableObject {
     // MARK: - Build
 
     /// mic = true: .playAndRecord with the input tap. mic = false: the same category without a mic (playback-only),
-    /// inputNode untouched. Playback-only adds .defaultToSpeaker so a phone without earphones uses the loudspeaker,
-    /// not the quiet receiver.
+    /// inputNode untouched. Both add .defaultToSpeaker so a phone without earphones uses the loudspeaker, not the
+    /// quiet receiver. Neither allows AirPlay (no .allowAirPlay), so no AirPlay loop.
     private func build(mic: Bool) throws {
         discardEngine()     // stops the old graph first (removes its tap if it had one)
         if mic {
             try avSession.setCategory(.playAndRecord, mode: callMode ? .voiceChat : .default,
-                                      options: [.allowBluetoothA2DP])
+                                      options: [.allowBluetoothA2DP, .defaultToSpeaker])
         } else {
             try avSession.setCategory(.playAndRecord, mode: .default,
                                       options: [.allowBluetoothA2DP, .defaultToSpeaker])
