@@ -289,6 +289,16 @@ final class AppState: ObservableObject {
         notice = "Forgot \(peer.name)"
     }
 
+    /// Mac-side display name for a paired iPhone (iOS only reports "iPhone"). Kept until that phone pairs again.
+    func renamePeer(_ peer: PairedPeer, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != peer.name else { return }
+        var renamed = peer
+        renamed.name = trimmed
+        pairings.save(renamed)
+        refreshPaired()
+    }
+
     private func clearPairing() {
         pairingLink = nil
         pairingPrompt = nil

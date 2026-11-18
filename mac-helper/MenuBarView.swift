@@ -2,85 +2,299 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-/// Menu bar dropdown: status, Mode, Disconnect / Reconnect, Launch at login, Quit.
+/// Menu bar panel (`.window` style). The layout is fixed: live values change the text inside
+/// rows, but rows do not appear or vanish under the pointer. The one exception is the pairing
+/// card at the top, which only exists while a pairing prompt is pending.
 struct MenuBarView: View {
     @ObservedObject var state: AppState
 
+    /// Inline rename / forget confirmation. At most one row is in an inline state at a time.
+    @State private var renamingID: Data?
+    @State private var renameDraft = ""
+    @State private var forgetID: Data?
+
     var body: some View {
-        Group {
-            Text(state.statusLine)
-            if state.usingFallback {
-                Text("Old driver — reinstall to remove the mic dot")
-            }
-
-            if state.connection != nil {
-                if let p = state.profile {
-                    Text("Profile: \(p.label) (\(p.bufferMs) ms)")
-                }
-                if state.sendingAudio {
-                    Text("Sending Mac audio to iPhone")
-                }
-                if state.micNeeded {
-                    Text("iPhone mic in use")
-                }
-                Button("Disconnect") { state.disconnect() }
-            }
-
-            if state.userDisconnected {
-                Button("Reconnect") { state.reconnect() }
-            }
-
+        VStack(alignment: .leading, spacing: 12) {
             if let prompt = state.pairingPrompt {
+                pairingCard(prompt)
                 Divider()
-                Text("Pair \"\(prompt.peerName)\"? Code \(prompt.code)")
-                Button("Allow") { state.decidePairing(true) }
+            }
+
+            statusCard
+
+            modeSection
+
+            Divider()
+
+            pairedSection
+
+            Divider()
+
+            controlsSection
+
+            Divider()
+
+            footer
+        }
+        .padding(14)
+        .frame(width: 300)
+        .onAppear { state.refreshLoginItem() }
+        // The panel is a window: it becomes key each time it opens, so the login-item state is re-read then.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            state.refreshLoginItem()
+        }
+    }
+
+    // MARK: - Pairing
+
+    private func pairingCard(_ prompt: PairingPrompt) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Pair \"\(prompt.peerName)\"?")
+                .font(.headline)
+                .lineLimit(2)
+            Text("Code")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(spacedCode(prompt.code))
+                .font(.system(size: 28, weight: .semibold, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .center)
+            HStack {
                 Button("Deny") { state.decidePairing(false) }
+                Spacer()
+                Button("Allow") { state.decidePairing(true) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
 
-            if let note = state.notice {
-                Text(note)
+    /// "123456" -> "123 456" (any other length is shown as-is).
+    private func spacedCode(_ code: String) -> String {
+        guard code.count == 6 else { return code }
+        return "\(code.prefix(3)) \(code.suffix(3))"
+    }
+
+    // MARK: - Status
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: state.menuIconName)
+                    .font(.system(size: 22))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(statusTitle)
+                        .font(.headline)
+                        .lineLimit(1)
+                    // Blank placeholder keeps the card height constant when there is no subtitle.
+                    Text(statusSubtitle.isEmpty ? " " : statusSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
-
-            Divider()
-
-            Text("Paired iPhones")
-            if state.pairedPeers.isEmpty {
-                Text("None yet")
+            HStack(spacing: 6) {
+                pill("Sending audio", on: state.sendingAudio)
+                pill("Mic in use", on: state.micNeeded)
+                Spacer(minLength: 0)
             }
-            ForEach(state.pairedPeers, id: \.id) { peer in
-                Button("Forget \(peer.name)") { state.forget(peer) }
-            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
 
-            Divider()
+    private var statusTitle: String {
+        if !state.driverInstalled { return "Driver not installed" }
+        if state.userDisconnected { return "Disconnected" }
+        if let c = state.connection { return "Connected to \(c.name)" }
+        return "Waiting for iPhone…"
+    }
 
+    /// "Wi-Fi · 10 ms" or "USB · 5 ms". RTT is rounded to 5 ms steps so the text does not jitter every second.
+    private var statusSubtitle: String {
+        guard state.driverInstalled, !state.userDisconnected, let c = state.connection else { return "" }
+        guard let rtt = c.rttMs else { return c.kind }
+        let rounded = max(5, Int((Double(rtt) / 5).rounded()) * 5)
+        return "\(c.kind) · \(rounded) ms"
+    }
+
+    private func pill(_ text: String, on: Bool) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(on ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.1)))
+            .foregroundStyle(on ? Color.primary : Color.secondary)
+    }
+
+    // MARK: - Mode
+
+    private var modeSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Picker("Mode", selection: Binding(
                 get: { state.latencyChoice },
                 set: { state.setLatencyChoice($0) }
             )) {
                 ForEach(LatencyChoice.allCases, id: \.self) { choice in
-                    Text(choice.title).tag(choice)
+                    Text(choice.segmentTitle).tag(choice)
                 }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(modeCaption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
 
-            Divider()
+    private var modeCaption: String {
+        guard let p = state.profile else { return "Applies when an iPhone connects" }
+        return "\(p.label) · ≈\(p.bufferMs) ms"
+    }
 
+    // MARK: - Paired iPhones
+
+    private var pairedSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Paired iPhones")
+                .font(.subheadline.weight(.semibold))
+            if state.pairedPeers.isEmpty {
+                Text("No paired iPhones")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(state.pairedPeers, id: \.id) { peer in
+                peerRow(peer)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func peerRow(_ peer: PairedPeer) -> some View {
+        if renamingID == peer.id {
+            HStack(spacing: 6) {
+                TextField("Name", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { commitRename(peer) }
+                Button("Save") { commitRename(peer) }
+                Button("Cancel") { renamingID = nil }
+            }
+            .controlSize(.small)
+        } else if forgetID == peer.id {
+            HStack(spacing: 6) {
+                Text("Forget \(peer.name)?")
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button("Cancel") { forgetID = nil }
+                Button("Forget", role: .destructive) {
+                    forgetID = nil
+                    state.forget(peer)
+                }
+            }
+            .controlSize(.small)
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "iphone")
+                    .foregroundStyle(.secondary)
+                Text(peer.name)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button("Rename") {
+                    renameDraft = peer.name
+                    renamingID = peer.id
+                    forgetID = nil
+                }
+                .buttonStyle(.borderless)
+                Button("Forget") {
+                    forgetID = peer.id
+                    renamingID = nil
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.red)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func commitRename(_ peer: PairedPeer) {
+        state.renamePeer(peer, to: renameDraft)
+        renamingID = nil
+    }
+
+    // MARK: - Controls
+
+    private var controlsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if state.userDisconnected {
+                    Button("Reconnect") { state.reconnect() }
+                } else {
+                    Button("Disconnect") { state.disconnect() }
+                        .disabled(state.connection == nil)
+                }
+                Spacer(minLength: 0)
+            }
             Toggle("Launch at login", isOn: Binding(
                 get: { state.launchAtLogin },
                 set: { state.setLaunchAtLogin($0) }
             ))
+            .toggleStyle(.switch)
             if state.loginNeedsApproval {
                 Text("Approve in System Settings → Login Items")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                    .controlSize(.small)
             }
+        }
+    }
 
-            Divider()
+    // MARK: - Footer
 
-            Button("Quit MacAudioBridge") {
+    /// "Paired with …" is shown by the status card and the list now, so it is not repeated here.
+    private var visibleNotice: String? {
+        guard let note = state.notice, !note.hasPrefix("Paired with ") else { return nil }
+        return note
+    }
+
+    private var footer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                if state.usingFallback {
+                    Text("Old driver — reinstall to remove the mic dot")
+                }
+                if let note = visibleNotice {
+                    Text(note)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Quit") {
                 state.disconnect()          // bye is written before the transport closes
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
+            .controlSize(.small)
         }
-        .onAppear { state.refreshLoginItem() }
+    }
+}
+
+private extension LatencyChoice {
+    /// Short segment label; the full `title` stays in the model.
+    var segmentTitle: String {
+        switch self {
+        case .auto: return "Auto"
+        case .calls: return "Calls"
+        case .music: return "Music"
+        }
     }
 }

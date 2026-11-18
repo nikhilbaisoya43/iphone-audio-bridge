@@ -10,6 +10,6 @@ struct MacAudioBridgeApp: App {
         } label: {
             Image(systemName: state.menuIconName)
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
     }
 }
