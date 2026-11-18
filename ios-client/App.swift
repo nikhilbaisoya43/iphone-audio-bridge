@@ -9,13 +9,16 @@ final class AppModel: ObservableObject {
     private let usb = USBListener()
 
     init() {
+        // Bonjour browsing only while no session is active (phase is published on main).
+        phaseObserver = session.$phase.sink { [weak self] phase in
+            if phase == .idle { self?.browser.resume() } else { self?.browser.stop() }
+        }
         usb.onConnection = { [weak self] conn in
             guard let self = self else { return }
             let t = TCPTransport(connection: conn, queue: self.session.queue)
             self.session.connect(t, macName: nil)
         }
         usb.start()
-        browser.start()
         activeObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -25,6 +28,7 @@ final class AppModel: ObservableObject {
     }
 
     private var activeObserver: NSObjectProtocol?
+    private var phaseObserver: AnyCancellable?
 
     func connect(_ mac: MacEndpoint) {
         let t = UDPTransport(endpoint: mac.endpoint, queue: session.queue)

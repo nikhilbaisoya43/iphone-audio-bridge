@@ -29,9 +29,6 @@ final class AudioEngine: ObservableObject {
         if wantRunning { startWithRetry(attempt: 0) }
     }
 
-    /// Diagnostics only (read off-main).
-    var isRunning: Bool { engine.isRunning }
-
     /// Playback gain 0...1. Stored behind a raw pointer so the render block reads it without ARC or locks.
     var gain: Float {
         get { gainStore.pointee }
@@ -135,7 +132,8 @@ final class AudioEngine: ObservableObject {
         try avSession.setCategory(.playAndRecord, mode: callMode ? .voiceChat : .default,
                                   options: [.allowBluetoothA2DP])
         try avSession.setPreferredSampleRate(IAB.sampleRate)
-        try avSession.setPreferredIOBufferDuration(0.01)
+        // 20 ms IO buffer when voice processing is off (fewer wakeups); keep 10 ms with voice processing.
+        try avSession.setPreferredIOBufferDuration(callMode ? 0.01 : 0.02)
         try avSession.setActive(true)
 
         discardEngine()
@@ -242,9 +240,6 @@ final class AudioEngine: ObservableObject {
         source = nil
     }
 
-    /// Diagnostics (read off-main): how often the engine was restarted / rebuilt.
-    private(set) var diagRestarts = 0
-    private(set) var diagRebuilds = 0
     private var recoverWork: DispatchWorkItem?
 
     /// Coalesces bursts of route/config notifications (voice processing itself fires one right
@@ -266,11 +261,9 @@ final class AudioEngine: ObservableObject {
             try avSession.setActive(true)
             engine.prepare()
             try engine.start()
-            diagRestarts += 1
             updateWiredState()
             return
         } catch {
-            diagRebuilds += 1
             startWithRetry(attempt: 0)
         }
     }

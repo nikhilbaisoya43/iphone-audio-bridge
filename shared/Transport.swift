@@ -1,6 +1,6 @@
 import Foundation
 
-/// A bidirectional packet pipe (Wi-Fi peer or USB stream).
+/// A bidirectional packet pipe (Wi-Fi peer or USB stream), implemented per platform.
 /// Callbacks may fire on any thread; set them before the transport starts delivering.
 protocol Transport: AnyObject {
     var kind: String { get }              // "USB" or "Wi-Fi"

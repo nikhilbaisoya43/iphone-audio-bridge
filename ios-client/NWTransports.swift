@@ -1,29 +1,21 @@
 // Transports carry shared Packet values. Both implementations run their NWConnection on the
 // queue passed in (the Session queue), so every callback is serialized with Session state.
+// The Transport protocol itself lives in shared/Transport.swift.
 import Foundation
 import Network
 
-protocol Transport: AnyObject {
-    var kind: String { get }
-    var onPacket: ((Packet) -> Void)? { get set }
-    var onClose: (() -> Void)? { get set }
-    func send(_ p: Packet)
-    func close()
-}
-
-/// Wi-Fi: one Packet per UDP datagram.
-final class UDPTransport: Transport {
-    let kind = "Wi-Fi"
+/// Connection plumbing shared by both transports: state handling, close, and a single failure notification.
+class NWTransportBase {
     var onPacket: ((Packet) -> Void)?
     var onClose: (() -> Void)?
 
-    private let conn: NWConnection
-    private let queue: DispatchQueue
-    private var closed = false
+    let conn: NWConnection
+    let queue: DispatchQueue
+    var closed = false
 
-    init(endpoint: NWEndpoint, queue: DispatchQueue) {
+    init(conn: NWConnection, queue: DispatchQueue) {
+        self.conn = conn
         self.queue = queue
-        self.conn = NWConnection(to: endpoint, using: .udp)
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled:
@@ -33,12 +25,6 @@ final class UDPTransport: Transport {
             }
         }
         conn.start(queue: queue)
-        receive()
-    }
-
-    func send(_ p: Packet) {
-        guard !closed else { return }
-        conn.send(content: p.encode(), completion: .contentProcessed({ _ in }))
     }
 
     func close() {
@@ -47,6 +33,32 @@ final class UDPTransport: Transport {
         onClose = nil
         onPacket = nil
         conn.cancel()
+    }
+
+    /// Connection died on its own: notify the owner once.
+    func fail() {
+        guard !closed else { return }
+        closed = true
+        conn.cancel()
+        let cb = onClose
+        onClose = nil
+        onPacket = nil
+        cb?()
+    }
+}
+
+/// Wi-Fi: one Packet per UDP datagram.
+final class UDPTransport: NWTransportBase, Transport {
+    let kind = "Wi-Fi"
+
+    init(endpoint: NWEndpoint, queue: DispatchQueue) {
+        super.init(conn: NWConnection(to: endpoint, using: .udp), queue: queue)
+        receive()
+    }
+
+    func send(_ p: Packet) {
+        guard !closed else { return }
+        conn.send(content: p.encode(), completion: .contentProcessed({ _ in }))
     }
 
     private func receive() {
@@ -62,56 +74,21 @@ final class UDPTransport: Transport {
             self.receive()
         }
     }
-
-    /// Connection died on its own: notify the owner once.
-    private func fail() {
-        guard !closed else { return }
-        closed = true
-        conn.cancel()
-        let cb = onClose
-        onClose = nil
-        onPacket = nil
-        cb?()
-    }
 }
 
 /// USB: TCP stream through usbmuxd, length-prefixed with StreamFramer.
-final class TCPTransport: Transport {
+final class TCPTransport: NWTransportBase, Transport {
     let kind = "USB"
-    var onPacket: ((Packet) -> Void)?
-    var onClose: (() -> Void)?
-
-    private let conn: NWConnection
-    private let queue: DispatchQueue
     private let deframer = StreamFramer.Deframer()
-    private var closed = false
 
     init(connection: NWConnection, queue: DispatchQueue) {
-        self.queue = queue
-        self.conn = connection
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                self?.fail()
-            default:
-                break
-            }
-        }
-        conn.start(queue: queue)
+        super.init(conn: connection, queue: queue)
         receive()
     }
 
     func send(_ p: Packet) {
         guard !closed else { return }
         conn.send(content: StreamFramer.frame(p), completion: .contentProcessed({ _ in }))
-    }
-
-    func close() {
-        guard !closed else { return }
-        closed = true
-        onClose = nil
-        onPacket = nil
-        conn.cancel()
     }
 
     private func receive() {
@@ -128,15 +105,5 @@ final class TCPTransport: Transport {
             }
             self.receive()
         }
-    }
-
-    private func fail() {
-        guard !closed else { return }
-        closed = true
-        conn.cancel()
-        let cb = onClose
-        onClose = nil
-        onPacket = nil
-        cb?()
     }
 }

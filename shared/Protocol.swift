@@ -11,9 +11,7 @@ public enum IAB {
     public static let speakerChannels = 2              // Mac -> phone
     public static let micChannels = 1                  // phone -> Mac
     public static let magic: UInt32 = 0x4941_4231      // "IAB1"
-    public static let version: UInt8 = 1
     public static let headerSize = 12
-    public static let maxDatagram = 4096
 }
 
 public enum PacketType: UInt8 {

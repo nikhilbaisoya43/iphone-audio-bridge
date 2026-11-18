@@ -77,8 +77,6 @@ public final class JitterBuffer {
         self.targetDepth = targetDepth; self.maxDepth = maxDepth
     }
 
-    public var depth: Int { frames.count }
-
     public func insert(seq: UInt16, samples: [Float]) {
         if let n = nextSeq, Int16(bitPattern: seq &- n) < 0 { return } // late, already played
         frames[seq] = samples

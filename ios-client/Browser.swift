@@ -17,10 +17,12 @@ final class Browser: ObservableObject {
     @Published private(set) var failure: String?
 
     private var browser: NWBrowser?
+    /// Set while a session is active. No browser runs then, and deferred restarts are ignored.
+    private var paused = false
 
     /// Starts browsing; results are delivered on the main queue.
     func start() {
-        guard browser == nil else { return }
+        guard browser == nil, !paused else { return }
         let b = NWBrowser(for: .bonjour(type: IAB.serviceType, domain: nil), using: .udp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             var seen = Set<String>()
@@ -47,6 +49,19 @@ final class Browser: ObservableObject {
         }
         b.start(queue: .main)
         browser = b
+    }
+
+    /// Stops browsing (main queue). Used while a session is active to save battery.
+    func stop() {
+        paused = true
+        browser?.cancel()
+        browser = nil
+    }
+
+    /// Resumes browsing after `stop()` (main queue).
+    func resume() {
+        paused = false
+        start()
     }
 
     /// Throws away the current browser and starts a fresh one. Call when the app becomes active:

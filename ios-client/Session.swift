@@ -30,9 +30,9 @@ final class Session: ObservableObject {
     private var live = false
     private var encoder: OpusEncoder?
     private var decoder: OpusDecoder?
-    private var usePCM = false
     private var jitter = JitterBuffer()
     private var micSeq: UInt16 = 0
+    private var micMuted = false            // Mac is in the music profile: no app reads the iPhone mic
     private var lastRx: UInt32 = 0
     private var micFrame = [Float](repeating: 0, count: IAB.frameSamples)
     private let silence = [Float](repeating: 0, count: IAB.frameSamples * IAB.speakerChannels)
@@ -79,10 +79,10 @@ final class Session: ObservableObject {
 
         let enc = OpusEncoder(channels: IAB.micChannels)
         encoder = enc
-        usePCM = (enc == nil)
         decoder = OpusDecoder(channels: IAB.speakerChannels)
         jitter.reset()
         micSeq = 0
+        micMuted = false                    // until the Mac's first .mode says otherwise
         audio.speakerRing.clear()
         audio.micRing.clear()
 
@@ -130,8 +130,8 @@ final class Session: ObservableObject {
     }
 
     private func startTimer() {
-        let tm = DispatchSource.makeTimerSource(flags: [.strict], queue: queue)
-        tm.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .microseconds(100))
+        let tm = DispatchSource.makeTimerSource(queue: queue)
+        tm.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(5))
         tm.setEventHandler { [weak self] in self?.onTick() }
         timer = tm
         tm.resume()
@@ -144,9 +144,6 @@ final class Session: ObservableObject {
     }
 
     // MARK: - Incoming (queue)
-
-    // Diagnostics (queue only), printed once a second.
-    private var dRxAudio = 0, dDecFail = 0, dSpk = 0, dMicSent = 0, dLastDecLen = -1
 
     private func handle(_ p: Packet) {
         lastRx = iabNowMs()
@@ -164,12 +161,8 @@ final class Session: ObservableObject {
             } else {
                 samples = decoder?.decode(p.payload)
             }
-            dRxAudio += 1
             if let s = samples, s.count == IAB.frameSamples * IAB.speakerChannels {
                 jitter.insert(seq: p.seq, samples: s)
-            } else {
-                dDecFail += 1
-                dLastDecLen = samples?.count ?? -1
             }
         case .volume:
             if let v = p.volumeValue {
@@ -193,6 +186,8 @@ final class Session: ObservableObject {
             jitter.reset()
             jitter.targetDepth = depth
             jitter.maxDepth = depth * 2 + 5
+            // Music profile: no app on the Mac reads the iPhone mic, so the mic is not captured or sent.
+            micMuted = profile == 1
             let name = profile == 0 ? "Call" : "Music"
             ui { self.modeLabel = "\(name) (\(ms) ms)" }
         case .bye:
@@ -201,13 +196,15 @@ final class Session: ObservableObject {
         }
     }
 
-    // MARK: - 5 ms tick (queue)
+    // MARK: - 10 ms tick (queue)
 
     private func onTick() {
         guard let t = transport else { return }
 
-        // (a) Mic -> encode -> send, one 20 ms frame per iteration.
-        while audio.micRing.available >= IAB.frameSamples {
+        // (a) Mic -> encode -> send, one 20 ms frame per iteration. When muted, captured audio is
+        // discarded instead. micSeq does not advance, so the Mac sees no seq gap and re-primes.
+        if micMuted { audio.micRing.clear() }
+        while !micMuted && audio.micRing.available >= IAB.frameSamples {
             _ = micFrame.withUnsafeMutableBufferPointer { buf in
                 audio.micRing.read(into: buf.baseAddress!, count: IAB.frameSamples)
             }
@@ -224,7 +221,6 @@ final class Session: ObservableObject {
             guard let data = payload else { continue }
             t.send(.audio(seq: micSeq, ts: iabNowMs(), payload: data, flags: flags))
             micSeq &+= 1
-            dMicSent += 1
         }
 
         // (b) Jitter buffer -> speaker ring, keeping ~60 ms queued.
@@ -242,10 +238,8 @@ final class Session: ObservableObject {
 
         // (c) Keepalive and liveness.
         tickCount += 1
-        if tickCount % 200 == 0 {
+        if tickCount % 100 == 0 {          // ping about every 1 s at the 10 ms tick
             t.send(.ping(ts: iabNowMs()))
-            print("IABDIAG rxAudio=\(dRxAudio) decFail=\(dDecFail) lastDecLen=\(dLastDecLen) spkFrames=\(dSpk) micSent=\(dMicSent) spkRing=\(audio.speakerRing.available) micRing=\(audio.micRing.available) engine=\(audio.isRunning) gain=\(audio.gain) restarts=\(audio.diagRestarts) rebuilds=\(audio.diagRebuilds) enc=\(encoder != nil) dec=\(decoder != nil) err=\(audio.lastError ?? "-")")
-            dRxAudio = 0; dDecFail = 0; dSpk = 0; dMicSent = 0
         }
         if iabNowMs() &- lastRx > 5_000 {
             teardown(sendBye: false)
@@ -254,7 +248,6 @@ final class Session: ObservableObject {
     }
 
     private func writeSpeaker(_ f: [Float]) {
-        dSpk += 1
         _ = f.withUnsafeBufferPointer { audio.speakerRing.write($0.baseAddress!, count: $0.count) }
     }
 

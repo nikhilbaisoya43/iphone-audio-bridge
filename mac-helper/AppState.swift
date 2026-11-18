@@ -188,7 +188,7 @@ final class AppState: ObservableObject {
     /// main queue keeps firing while the menu is open (a run-loop Timer would pause).
     private func startModeTimer() {
         stopModeTimer()
-        let t = DispatchSource.makeTimerSource(flags: [.strict], queue: .main)
+        let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now(), repeating: .milliseconds(500), leeway: .milliseconds(50))
         t.setEventHandler { [weak self] in self?.modeTick() }
         modeTimer = t

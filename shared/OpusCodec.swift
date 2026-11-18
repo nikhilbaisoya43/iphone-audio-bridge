@@ -35,11 +35,6 @@ public final class OpusEncoder {
         self.outBuf = AVAudioCompressedBuffer(format: of, packetCapacity: 1, maximumPacketSize: maxPkt)
     }
 
-    /// Changes the target bitrate for the following frames. Call from the same queue as `encode`.
-    public func setBitRate(_ bps: Int) {
-        converter.bitRate = bps
-    }
-
     /// `samples` must hold frameSamples * channels interleaved floats.
     public func encode(_ samples: UnsafePointer<Float>) -> Data? {
         let n = IAB.frameSamples * channels

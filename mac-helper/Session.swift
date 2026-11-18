@@ -44,8 +44,8 @@ final class Session {
             lastRx = iabNowMs()
             lastPing = 0
             pingTs = nil
-            let t = DispatchSource.makeTimerSource(flags: .strict, queue: q)
-            t.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .microseconds(200))
+            let t = DispatchSource.makeTimerSource(queue: q)
+            t.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(5))
             t.setEventHandler { [weak self] in self?.tick() }
             timer = t
             t.resume()
@@ -152,6 +152,9 @@ final class Session {
         let n = frame * IAB.speakerChannels
         while deviceIO.speakerRing.available >= n {
             deviceIO.speakerRing.read(into: scratch, count: n)
+            // Silence suppression (DTX): silent frames are neither sent nor counted in seq, so the phone
+            // sees contiguous seq numbers, under-runs during the gap and re-primes its jitter buffer.
+            if Session.isSilent(scratch, count: n) { continue }
             if let enc = encoder, let data = enc.encode(scratch) {
                 transport.send(.audio(seq: seq, ts: iabNowMs(), payload: data))
             } else {
@@ -183,6 +186,12 @@ final class Session {
         if now &- lastRx > 5000 {
             report("timeout")
         }
+    }
+
+    /// True when every sample is below 1e-4 in magnitude (about -80 dBFS).
+    private static func isSilent(_ p: UnsafeMutablePointer<Float>, count n: Int) -> Bool {
+        for i in 0..<n where abs(p[i]) >= 1e-4 { return false }
+        return true
     }
 
     private func report(_ reason: String) {
