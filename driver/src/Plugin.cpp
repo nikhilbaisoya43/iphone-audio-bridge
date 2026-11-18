@@ -1,4 +1,5 @@
 // Entry point for the iPhoneAudio HAL plug-in (CFPlugIn factory).
+#include "AudioProperty.h"
 #include "BridgeDevices.h"
 #include "ConnProperty.h"
 #include "ModeProperty.h"
@@ -17,6 +18,7 @@ struct Bridge
     std::shared_ptr<aspl::Driver> driver;
     std::shared_ptr<ConnectionControl> conn; // must outlive the devices' property hooks
     std::shared_ptr<ModeControl> mode;       // 'mius' / 'ltcy'; same lifetime rule
+    std::shared_ptr<AudioControl> audio;     // 'pcmo' / 'pcmi'; same lifetime rule
 };
 
 Bridge CreateBridge()
@@ -40,10 +42,14 @@ Bridge CreateBridge()
     auto mode = std::make_shared<ModeControl>(devices);
     mode->Register();
 
+    auto audio = std::make_shared<AudioControl>(devices);
+    audio->Register();
+
     Bridge bridge;
     bridge.driver = std::make_shared<aspl::Driver>(context, plugin);
     bridge.conn = std::move(conn);
     bridge.mode = std::move(mode);
+    bridge.audio = std::move(audio);
     return bridge;
 }
 

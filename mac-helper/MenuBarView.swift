@@ -7,6 +7,9 @@ struct MenuBarView: View {
 
     var body: some View {
         Text(state.statusLine)
+        if state.usingFallback {
+            Text("Old driver — reinstall to remove the mic dot")
+        }
 
         if state.connection != nil {
             if let p = state.profile {

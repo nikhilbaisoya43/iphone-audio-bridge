@@ -68,6 +68,35 @@ public:
         return n;
     }
 
+    // Consumer side for the property path (not the IO path): copies up to maxCount samples
+    // that are buffered, rounded down to a multiple of align, WITHOUT zero-filling.
+    // Honours a pending requestClear() like read(). Returns the number of samples copied.
+    // Only one consumer may call read() or drain(), and only while the other side is idle.
+    std::size_t drain(float* dst, std::size_t maxCount, std::size_t align) noexcept
+    {
+        if (align == 0) {
+            align = 1;
+        }
+        if (clearPending_.exchange(false, std::memory_order_acquire)) {
+            readIdx_.store(writeIdx_.load(std::memory_order_acquire), std::memory_order_release);
+        }
+
+        const std::size_t r = readIdx_.load(std::memory_order_acquire);
+        const std::size_t w = writeIdx_.load(std::memory_order_acquire);
+        std::size_t n = w - r;
+        if (n > maxCount) {
+            n = maxCount;
+        }
+        n -= n % align;
+
+        for (std::size_t i = 0; i < n; ++i) {
+            dst[i] = buffer_[(r + i) & kMask];
+        }
+
+        readIdx_.store(r + n, std::memory_order_release);
+        return n;
+    }
+
     // Control thread: schedule a flush of all buffered samples on the next read().
     void requestClear() noexcept
     {

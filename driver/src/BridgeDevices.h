@@ -38,6 +38,11 @@ struct BridgeRings
     // mach_absolute_time() of the last OnReadClientInput() on the public device (0 = never).
     // Written on the RT path with a relaxed store; read by the 'mius' property.
     std::atomic<std::uint64_t> lastPublicInputTicks{0};
+
+    // Set by the first 'pcmo' read or 'pcmi' write (AudioProperty.cpp). While true, the
+    // internal device's IO handlers neither consume ring A nor produce into ring B, so the
+    // property path is the sole consumer of A and sole producer of B. Cleared by 'conn' = 0.
+    std::atomic<bool> propertyTransport{false};
 };
 
 // Per-device handler. Reads are cached per IO cycle (keyed by requested timestamp) so that

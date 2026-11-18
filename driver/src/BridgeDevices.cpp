@@ -72,6 +72,13 @@ void RingIOHandler::OnReadClientInput(const std::shared_ptr<aspl::Client>& /*cli
         return;
     }
 
+    // Property transport: ring A is drained by 'pcmo', so the internal input is silence here.
+    if (!isPublic_ && rings_->propertyTransport.load(std::memory_order_acquire)) {
+        std::memset(out, 0, bytesCount);
+        cacheValid_ = false;
+        return;
+    }
+
     if (isPublic_) {
         rings_->toPublic.read(out, samples); // ring B (mono)
     } else {
@@ -115,6 +122,10 @@ void RingIOHandler::OnWriteMixedOutput(const std::shared_ptr<aspl::Stream>& /*st
     if (isPublic_) {
         rings_->toInternal.write(in, samples); // ring A (stereo)
     } else {
+        // Property transport: ring B is produced by 'pcmi', so internal output is ignored.
+        if (rings_->propertyTransport.load(std::memory_order_acquire)) {
+            return;
+        }
         rings_->toPublic.write(in, samples); // ring B (mono)
     }
 }

@@ -18,7 +18,7 @@ set(ASPL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ASPL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(libASPL)
 
-add_library(iPhoneAudio MODULE src/Plugin.cpp src/BridgeDevices.cpp src/ConnProperty.cpp src/ModeProperty.cpp)
+add_library(iPhoneAudio MODULE src/Plugin.cpp src/BridgeDevices.cpp src/ConnProperty.cpp src/ModeProperty.cpp src/AudioProperty.cpp)
 target_include_directories(iPhoneAudio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(iPhoneAudio PRIVATE libASPL)
 target_compile_options(iPhoneAudio PRIVATE -Wall -Wextra)

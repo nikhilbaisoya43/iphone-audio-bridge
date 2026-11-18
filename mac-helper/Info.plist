@@ -28,6 +28,7 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>MacAudioBridge finds and connects to your iPhone on the local Wi-Fi network.</string>
+	<!-- Needed only by the old-driver IOProc fallback (DeviceIO). The property path never opens the input. -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>MacAudioBridge reads the iPhone microphone through the virtual iPhone Bridge device so Mac apps can use it.</string>
 </dict>

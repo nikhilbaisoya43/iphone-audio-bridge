@@ -20,8 +20,10 @@ final class AppState: ObservableObject {
     @Published private(set) var profile: LatencyProfile?
     /// A Mac app reads the iPhone mic (driver 'mius'). Only meaningful while a session is active.
     @Published private(set) var micNeeded = false
-    /// The loopback IOProc runs, i.e. Mac audio is being sent to the iPhone.
+    /// Mac audio is being sent to the iPhone (the public device runs somewhere).
     @Published private(set) var sendingAudio = false
+    /// The session runs on the old-driver IOProc fallback (driver lacks 'pcmo'/'pcmi').
+    @Published private(set) var usingFallback = false
 
     private let deviceIO = DeviceIO()
     private let volume = VolumeSync()
@@ -167,6 +169,7 @@ final class AppState: ObservableObject {
             return
         }
         session = s
+        usingFallback = s.usesIOProcFallback
         connection = ConnectionInfo(name: remoteName ?? "iPhone", kind: t.kind, rttMs: nil)
         profile = initial
         micNeeded = modePolicy.micNeeded
@@ -183,6 +186,7 @@ final class AppState: ObservableObject {
             connection = nil
             profile = nil
             micNeeded = false
+            usingFallback = false
             stopModeTimer()
             deviceIO.setDriverLatency(frames: LatencyProfile.call.driverLatencyFrames)
         }

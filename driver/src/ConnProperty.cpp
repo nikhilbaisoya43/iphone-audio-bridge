@@ -45,6 +45,11 @@ void ConnectionControl::Set(CFStringRef value)
     // Drop stale audio from either side of the loopback on every connection change.
     devices_.rings->toInternal.requestClear();
     devices_.rings->toPublic.requestClear();
+
+    // Disconnect ends property transport; the IO handlers resume the rings.
+    if (disconnect) {
+        devices_.rings->propertyTransport.store(false, std::memory_order_release);
+    }
 }
 
 } // namespace iphoneaudio

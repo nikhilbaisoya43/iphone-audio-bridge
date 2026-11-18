@@ -2,7 +2,27 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 
+/// Thread-safe "may the speaker pull run now" flag. Main queue opens it; the tick queue reads it.
+final class PullGate {
+    private let lock = NSLock()
+    private var openUntil: TimeInterval = 0   // systemUptime seconds; .infinity = open while the device runs
+
+    func open(until t: TimeInterval) {
+        lock.lock()
+        openUntil = t
+        lock.unlock()
+    }
+
+    func isOpen(now: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return now < openUntil
+    }
+}
+
 /// Talks to the driver's hidden "Bridge (Internal)" device and to the public "iPhone Speaker & Mic" device.
+/// Property transport (normal): audio moves via PropertyAudio ('pcmo'/'pcmi'); no input stream is opened.
+/// Fallback (old driver only): the IOProc below moves the same audio, and opens the internal input.
 /// Internal input  (2ch Float32 48k) = Mac system audio going to the phone  -> speakerRing
 /// Internal output (1ch Float32 48k) = phone mic going into Mac apps        <- micRing
 final class DeviceIO {
@@ -26,16 +46,22 @@ final class DeviceIO {
     private var ioProc: AudioDeviceIOProcID?
     private var deviceListBlock: AudioObjectPropertyListenerBlock?
 
-    // Session-scoped IO. The loopback IOProc (internal device input = Mac audio to the phone, and the
-    // internal output = phone mic) runs only while the public device is running somewhere, so macOS
-    // shows its mic indicator only while an app actually uses the iPhone device.
+    /// Written on the main queue, read on the session tick queue: whether Mac audio may be pulled ('pcmo').
+    let speakerGate = PullGate()
+
+    // Session-scoped state. The public device's "running somewhere" state drives everything:
+    // - property transport (driver has 'pcmo'/'pcmi'): no IOProc at all; only `sending` and `speakerGate` follow it.
+    // - fallback (old driver): the loopback IOProc runs while the public device runs. This is the only
+    //   path that opens the internal device's input stream, which is what lights the macOS mic dot.
     private var sessionActive = false
+    private var ioProcEnabled = true          // set by beginSession: true = fallback IOProc path
+    private var sending = false               // main queue; mirrors what onIORunning last reported
     private var publicDevice: AudioObjectID?
     private var runningBlock: AudioObjectPropertyListenerBlock?
     private var stopWork: DispatchWorkItem?
-    /// Main queue. Fired with true when the IOProc starts and false when it stops.
+    /// Main queue. Fired with true when Mac audio starts going to the phone and false when it stops.
     var onIORunning: ((Bool) -> Void)?
-    /// How long the IOProc keeps running after the public device stops running.
+    /// How long sending (and the speaker pull) continues after the public device stops running.
     static let idleStopDelay: TimeInterval = 2
 
     deinit {
@@ -76,8 +102,10 @@ final class DeviceIO {
 
     // MARK: - Session IO (main queue)
 
-    /// Call after the public device is shown (conn=1). The IOProc follows the public device's running state.
-    func beginSession() {
+    /// Call after the public device is shown (conn=1). `ioProc` true = old driver, fallback IOProc path.
+    /// Either way the public device's running state decides when Mac audio is being sent.
+    func beginSession(ioProc: Bool) {
+        ioProcEnabled = ioProc
         sessionActive = true
         attachPublic()
     }
@@ -88,7 +116,9 @@ final class DeviceIO {
         detachPublic()
         stopWork?.cancel()
         stopWork = nil
+        speakerGate.open(until: 0)
         stopIO()
+        setSending(false)
     }
 
     /// Call when the system device list changed during a session (the public device may have appeared).
@@ -132,22 +162,32 @@ final class DeviceIO {
         return running != 0
     }
 
-    /// Starts the IOProc while the public device runs; stops it `idleStopDelay` after it stops.
+    /// Follows the public device's running state. While it runs: sending is on, the speaker pull is open,
+    /// and (fallback only) the IOProc runs. When it stops: all of that ends `idleStopDelay` later.
     private func reevaluate() {
         guard sessionActive else { return }
         if isPublicRunning() {
             stopWork?.cancel()
             stopWork = nil
-            startIO()
-        } else if ioProc != nil, stopWork == nil {
+            speakerGate.open(until: .infinity)
+            if ioProcEnabled { startIO() } else { setSending(true) }
+        } else if stopWork == nil, (ioProcEnabled ? ioProc != nil : sending) {
+            speakerGate.open(until: ProcessInfo.processInfo.systemUptime + DeviceIO.idleStopDelay)
             let w = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 self.stopWork = nil
-                self.stopIO()
+                if self.ioProcEnabled { self.stopIO() } else { self.setSending(false) }
             }
             stopWork = w
             DispatchQueue.main.asyncAfter(deadline: .now() + DeviceIO.idleStopDelay, execute: w)
         }
+    }
+
+    /// Reports `sending` changes once (main queue).
+    private func setSending(_ on: Bool) {
+        guard sending != on else { return }
+        sending = on
+        onIORunning?(on)
     }
 
     // MARK: - Driver control
@@ -189,7 +229,10 @@ final class DeviceIO {
         return st == noErr
     }
 
-    // MARK: - IOProc
+    // MARK: - IOProc (FALLBACK ONLY: used when the driver lacks 'pcmo'/'pcmi', see Session.start)
+    //
+    // Opening the internal device's input stream here makes macOS show the orange mic dot.
+    // Keep this path only for driver/helper version skew; the property path never reaches it.
 
     /// Starts the IOProc on the internal device. Idempotent. Main thread only (not the audio thread).
     @discardableResult
@@ -210,7 +253,7 @@ final class DeviceIO {
         }
         ioDevice = dev
         ioProc = proc
-        onIORunning?(true)
+        setSending(true)
         return true
     }
 
@@ -220,7 +263,7 @@ final class DeviceIO {
         AudioDeviceStop(ioDevice, proc)
         AudioDeviceDestroyIOProcID(ioDevice, proc)
         ioProc = nil
-        onIORunning?(false)
+        setSending(false)
     }
 
     /// Real-time callback body. No allocation, no locks other than the PCMRing trylock, no logging.
