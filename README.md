@@ -33,6 +33,7 @@ Your Mac's built-in mic picks up the room, and Bluetooth headsets add lag and sw
 - **HiFi or Call mode.**
   - HiFi (default) gives full-band stereo.
   - Call mode switches on the iPhone's own echo cancellation and noise suppression.
+- **Auto mode.** When any app uses the iPhone mic (a call), it switches to low delay (~60 ms). When only playback is running (music or video), it switches to a smooth 500 ms buffer at 256 kbps. In that case the driver reports the delay to macOS so video stays lip-synced. You can override it from the menu bar (Auto / Calls / Music).
 - **Keeps playing with the iPhone locked**, using background audio.
 - **Volume keys.** The Mac volume keys control the iPhone output.
 - **Menu bar app** on the Mac, and a one-screen app on the iPhone.
@@ -71,19 +72,38 @@ Early but working. Tested on an iPhone 12 (iOS 26) with macOS 26 (Apple Silicon)
 | Mac audio → iPhone earphones | ✅ |
 | iPhone mic → Mac | ✅ streaming. Not yet tested in a Zoom or Meet call |
 | Volume keys → iPhone | ⏳ not yet tested |
+| Auto mode (Call ↔ Music switching) | ⏳ new in v0.2.0, not yet tested on device |
 | Notarized installer / App Store / TestFlight | ⏳ needs a paid Apple Developer account |
 
 ## Install
 
 ### Mac
 
-Build the installer (see [Build](#build)), then double-click `build/pkg/iPhoneAudioBridge-<version>.pkg`. It installs:
+No Xcode needed. Open Terminal and paste:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nikhilbaisoya43/iphone-audio-bridge/main/install.sh | bash
+```
+
+The script downloads the latest release, checks it, and installs it with one admin password prompt. It needs macOS 13 or later. It installs:
 - the driver to `/Library/Audio/Plug-Ins/HAL/`;
 - the menu bar app to `/Applications/`.
 
-It then restarts Core Audio. Allow the **Microphone** and **Local Network** prompts when they appear.
+It then restarts Core Audio and opens the app. Allow the **Microphone** and **Local Network** prompts when they appear.
 
-Without a Developer ID signature, macOS may block the package. Right-click it and choose **Open**.
+Options: `... | IAB_VERSION=v0.2.0 bash` installs a specific release. `... | IAB_PKG=/path/to/file.pkg bash` installs a package you already have.
+
+**Alternative: download the package.** Get `iPhoneAudioBridge-<version>.pkg` from the [Releases](../../releases) page and double-click it. The package is ad-hoc signed, not notarized, because there is no paid Apple Developer account. macOS may block it when you open it. If it does:
+1. Click **Done** on the warning.
+2. Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the package name. Confirm with your password.
+
+**Uninstall:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nikhilbaisoya43/iphone-audio-bridge/main/install.sh | bash -s -- --uninstall
+```
+
+It asks before it deletes anything.
 
 ### iPhone
 

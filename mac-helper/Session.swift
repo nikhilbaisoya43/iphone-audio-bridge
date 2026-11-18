@@ -32,9 +32,9 @@ final class Session {
         scratch.deallocate()
     }
 
-    /// Sets up codecs and the tick timer, then brings up the driver (conn=1 + IOProc) and sends hello.
-    func start() -> Bool {
-        let enc = OpusEncoder(channels: IAB.speakerChannels, bitRate: 128_000)   // nil -> PCM16 fallback
+    /// Sets up codecs and the tick timer, then brings up the driver (conn=1 + IOProc) and sends hello and the mode.
+    func start(profile: LatencyProfile) -> Bool {
+        let enc = OpusEncoder(channels: IAB.speakerChannels, bitRate: profile.bitRate)   // nil -> PCM16 fallback
         let dec = OpusDecoder(channels: IAB.micChannels)       // nil -> incoming Opus packets are dropped
         deviceIO.speakerRing.clear()
         deviceIO.micRing.clear()
@@ -62,7 +62,20 @@ final class Session {
             return false
         }
         transport.send(.hello(name: Host.current().localizedName ?? "Mac"))
+        transport.send(.mode(profile: profile.rawValue, bufferMs: profile.bufferMs))
         return true
+    }
+
+    /// Switches profile mid-session: new Opus bitrate and the phone's jitter target.
+    func setProfile(_ p: LatencyProfile) {
+        q.async { [self] in
+            guard !self.stopped else { return }
+            // A fresh encoder guarantees the new bitrate (AVAudioConverter may ignore a mid-stream change).
+            if self.encoder != nil, let fresh = OpusEncoder(channels: IAB.speakerChannels, bitRate: p.bitRate) {
+                self.encoder = fresh
+            }
+            self.transport.send(.mode(profile: p.rawValue, bufferMs: p.bufferMs))
+        }
     }
 
     /// Idempotent. `sendBye` tells the remote before the transport closes.
@@ -126,8 +139,8 @@ final class Session {
             }
         case .bye:
             report("bye")
-        case .volume:
-            break   // phone never sends volume to the Mac
+        case .volume, .mode:
+            break   // phone never sends volume or mode to the Mac
         }
     }
 

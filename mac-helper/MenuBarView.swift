@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Menu bar dropdown: status, Disconnect, Launch at login, Quit.
+/// Menu bar dropdown: status, Mode, Disconnect, Launch at login, Quit.
 struct MenuBarView: View {
     @ObservedObject var state: AppState
 
@@ -9,7 +9,21 @@ struct MenuBarView: View {
         Text(state.statusLine)
 
         if state.connection != nil {
+            if let p = state.profile {
+                Text("Profile: \(p.label) (\(p.bufferMs) ms)")
+            }
             Button("Disconnect") { state.disconnect() }
+        }
+
+        Divider()
+
+        Picker("Mode", selection: Binding(
+            get: { state.latencyChoice },
+            set: { state.setLatencyChoice($0) }
+        )) {
+            ForEach(LatencyChoice.allCases, id: \.self) { choice in
+                Text(choice.title).tag(choice)
+            }
         }
 
         Divider()

@@ -9,6 +9,8 @@ final class DeviceIO {
     static let internalUID = "com.hasslefree.iphoneaudio.internal"
     static let publicUID = "com.hasslefree.iphoneaudio.public"
     static let connSelector: AudioObjectPropertySelector = 0x636F_6E6E   // 'conn'
+    static let miusSelector: AudioObjectPropertySelector = 0x6D69_7573   // 'mius' (read-only, "1"/"0")
+    static let ltcySelector: AudioObjectPropertySelector = 0x6C74_6379   // 'ltcy' (frames, read/write)
 
     let speakerRing = PCMRing(capacity: 48_000 * 2)
     let micRing = PCMRing(capacity: 48_000)
@@ -65,10 +67,32 @@ final class DeviceIO {
     /// Sets the driver's 'conn' property on the internal device: "1" shows the public device, "0" hides it.
     @discardableResult
     func setConn(_ on: Bool) -> Bool {
+        writeCFString(DeviceIO.connSelector, on ? "1" : "0")
+    }
+
+    /// Sets the public output latency (frames) via 'ltcy'. The driver applies it to the output stream.
+    @discardableResult
+    func setDriverLatency(frames: UInt32) -> Bool {
+        writeCFString(DeviceIO.ltcySelector, String(frames))
+    }
+
+    /// True if some client read the public device's input in the last 500 ms ('mius' = "1").
+    func publicInputActive() -> Bool {
         guard let dev = DeviceIO.internalDeviceID() else { return false }
-        var a = DeviceIO.addr(DeviceIO.connSelector)
-        // The driver reads a CFStringRef (pointer-sized) from the data buffer.
-        let s: String = on ? "1" : "0"
+        var a = DeviceIO.addr(DeviceIO.miusSelector)
+        var ref: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let st = AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &ref)
+        // The driver returns a +1 CFString; takeRetainedValue() hands ownership to us.
+        guard st == noErr, let value = ref?.takeRetainedValue() else { return false }
+        return (value as String) == "1"
+    }
+
+    /// Writes a CFString custom property on the internal device. The driver reads a CFStringRef
+    /// (pointer-sized) from the data buffer.
+    private func writeCFString(_ selector: AudioObjectPropertySelector, _ s: String) -> Bool {
+        guard let dev = DeviceIO.internalDeviceID() else { return false }
+        var a = DeviceIO.addr(selector)
         let value = s as CFString
         var ref = Unmanaged.passUnretained(value)
         let st = withExtendedLifetime(value) {

@@ -11,6 +11,8 @@
 #include <aspl/Plugin.hpp>
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 
 namespace iphoneaudio {
@@ -32,6 +34,10 @@ struct BridgeRings
 {
     RingA toInternal; // ring A
     RingB toPublic;   // ring B
+
+    // mach_absolute_time() of the last OnReadClientInput() on the public device (0 = never).
+    // Written on the RT path with a relaxed store; read by the 'mius' property.
+    std::atomic<std::uint64_t> lastPublicInputTicks{0};
 };
 
 // Per-device handler. Reads are cached per IO cycle (keyed by requested timestamp) so that
@@ -84,6 +90,7 @@ struct BridgeDevices
 {
     std::shared_ptr<aspl::Device> publicDevice;
     std::shared_ptr<aspl::Device> internalDevice;
+    std::shared_ptr<aspl::Stream> publicOutput; // output stream of the public device ('ltcy' target)
     std::shared_ptr<BridgeRings> rings;
 };
 

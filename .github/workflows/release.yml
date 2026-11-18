@@ -1,0 +1,95 @@
+name: release
+
+# Tag a version (git tag v0.2.0 && git push origin v0.2.0) to publish a GitHub Release
+# with the installer .pkg and the unsigned iOS .ipa. Run it by hand from the Actions tab
+# to build the same artifacts without publishing a release.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+            VERSION="${TAG#v}"
+          else
+            TAG=""
+            VERSION="0.0.0-dev"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Building version $VERSION (tag '${TAG:-none}')"
+
+      - name: Tools
+        run: |
+          brew install cmake xcodegen
+          xcodebuild -version
+
+      - name: Build driver (CMake, ad-hoc signed by CMake)
+        run: |
+          cmake -S driver -B build/driver -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/driver
+          codesign --verify --verbose=2 build/driver/iPhoneAudio.driver
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build Mac app (unsigned, then ad-hoc signed)
+        run: |
+          xcodebuild -project iPhoneAudioBridge.xcodeproj -target MacAudioBridge \
+            -configuration Release CODE_SIGNING_ALLOWED=NO \
+            SYMROOT="$PWD/build/xc" build
+          codesign --force --deep -s - \
+            --entitlements mac-helper/MacAudioBridge.entitlements \
+            build/xc/Release/MacAudioBridge.app
+          codesign --verify --deep --strict --verbose=2 build/xc/Release/MacAudioBridge.app
+
+      - name: Build installer .pkg
+        run: |
+          SKIP_BUILD=1 \
+          DRIVER_PATH=build/driver/iPhoneAudio.driver \
+          APP_PATH=build/xc/Release/MacAudioBridge.app \
+          VERSION="$VERSION" \
+          OUT_DIR=build/pkg \
+          installer/build_pkg.sh
+          ls -la build/pkg
+
+      - name: Build iOS app (unsigned .ipa)
+        run: |
+          xcodebuild -project iPhoneAudioBridge.xcodeproj -target iPhoneAudioClient \
+            -sdk iphoneos -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            SYMROOT="$PWD/build/xc" build
+          APP=$(find build/xc/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../iPhoneAudioClient-unsigned.ipa Payload)
+          ls -la build/*.ipa
+
+      - name: Upload artifacts (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneAudioBridge-${{ env.VERSION }}
+          path: |
+            build/pkg/*.pkg
+            build/iPhoneAudioClient-unsigned.ipa
+
+      - name: Publish GitHub Release (tag)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" build/pkg/*.pkg build/iPhoneAudioClient-unsigned.ipa \
+            --title "iPhone Audio Bridge $TAG" --generate-notes

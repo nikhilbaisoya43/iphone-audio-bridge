@@ -17,6 +17,8 @@ final class Session: ObservableObject {
     @Published private(set) var rttMs: Int?
     @Published private(set) var volume: Float = 1
     @Published private(set) var lastError: String?
+    /// Mac-chosen latency profile, e.g. "Call (60 ms)". nil until the Mac sends one.
+    @Published private(set) var modeLabel: String?
 
     let audio = AudioEngine()
     /// Serial queue shared with the transports so all callbacks are serialized with session state.
@@ -123,6 +125,7 @@ final class Session: ObservableObject {
             self.macName = nil
             self.kind = nil
             self.rttMs = nil
+            self.modeLabel = nil
         }
     }
 
@@ -180,6 +183,18 @@ final class Session: ObservableObject {
         case .pong:
             let rtt = Int(iabNowMs() &- p.ts)
             ui { self.rttMs = rtt }
+        case .mode:
+            guard let profile = p.modeProfile, let ms = p.modeBufferMs else { break }
+            // Jitter target: frames to hold before playback (20 ms each), and a cap that trims
+            // the buffer back to the target if it grows past it.
+            let depth = max(2, ms / 20)
+            // reset() re-primes at the new target. Changing targetDepth alone does nothing
+            // while the buffer is already primed, so the new delay would never take effect.
+            jitter.reset()
+            jitter.targetDepth = depth
+            jitter.maxDepth = depth * 2 + 5
+            let name = profile == 0 ? "Call" : "Music"
+            ui { self.modeLabel = "\(name) (\(ms) ms)" }
         case .bye:
             teardown(sendBye: false)
             ui { self.lastError = "Mac disconnected" }

@@ -1,4 +1,7 @@
 #include "BridgeDevices.h"
+#include "ModeProperty.h"
+
+#include <mach/mach_time.h>
 
 #include <cstring>
 
@@ -57,6 +60,11 @@ void RingIOHandler::OnReadClientInput(const std::shared_ptr<aspl::Client>& /*cli
 {
     auto* out = static_cast<float*>(bytes);
     const std::size_t samples = bytesCount / sizeof(float);
+
+    // Activity marker for the 'mius' property (Auto mode). A single relaxed atomic store.
+    if (isPublic_) {
+        rings_->lastPublicInputTicks.store(mach_absolute_time(), std::memory_order_relaxed);
+    }
 
     // Another client reading in the same IO cycle gets the same samples.
     if (cacheValid_ && cacheTimestamp_ == timestamp && cacheBytes_ == bytesCount) {
@@ -131,13 +139,16 @@ BridgeDevices CreateBridgeDevices(std::shared_ptr<const aspl::Context> context)
 
     auto pub = std::make_shared<aspl::Device>(context, pubParams);
 
-    auto outStream = pub->AddStreamAsync(StreamOf(aspl::Direction::Output, 2));
+    // Output latency lives on the output stream: HAL adds stream latency to device latency,
+    // so this changes output latency only and leaves the input side untouched.
+    aspl::StreamParameters outParams = StreamOf(aspl::Direction::Output, 2);
+    outParams.Latency = kDefaultOutputLatencyFrames;
+    auto outStream = pub->AddStreamAsync(outParams);
     pub->AddStreamAsync(StreamOf(aspl::Direction::Input, 1));
 
     // Volume + mute controls so Mac volume keys / mute reach the device. They are NOT
     // attached to the stream, so libASPL's Stream::ApplyProcessing() never attenuates;
     // the volume value is read by the helper, which forwards it to the phone.
-    (void)outStream;
     pub->AddVolumeControlAsync(kAudioObjectPropertyScopeOutput);
     auto mute = pub->AddMuteControlAsync(kAudioObjectPropertyScopeOutput);
 
@@ -162,6 +173,7 @@ BridgeDevices CreateBridgeDevices(std::shared_ptr<const aspl::Context> context)
     BridgeDevices out;
     out.publicDevice = std::move(pub);
     out.internalDevice = std::move(internal);
+    out.publicOutput = std::move(outStream);
     out.rings = std::move(rings);
     return out;
 }

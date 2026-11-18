@@ -13,6 +13,9 @@ struct ContentView: View {
             List {
                 Section("Status") {
                     Text(statusText)
+                    if let mode = session.modeLabel {
+                        Text("Mode: \(mode)")
+                    }
                     if let rtt = session.rttMs {
                         Text("Round trip: \(rtt) ms")
                     }
@@ -36,11 +39,11 @@ struct ContentView: View {
                 }
 
                 Section {
-                    Toggle("Call mode", isOn: Binding(
+                    Toggle("Echo & noise cancellation", isOn: Binding(
                         get: { audio.callMode },
                         set: { audio.setCallMode($0) }))
                 } footer: {
-                    Text("Off = full stereo quality (best with wired earphones). On = iPhone echo + noise cancellation, phone-call sound quality.")
+                    Text("On = iPhone echo and noise cancellation, phone-call sound quality. Off = full stereo quality (best with wired earphones).")
                 }
 
                 Section("Macs on Wi-Fi") {

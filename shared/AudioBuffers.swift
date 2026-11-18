@@ -68,7 +68,7 @@ public final class JitterBuffer {
     public enum Output { case frame([Float]), missing, empty }
 
     public var targetDepth: Int            // frames to hold before starting (3 = 60 ms)
-    public let maxDepth: Int
+    public var maxDepth: Int
     private var frames: [UInt16: [Float]] = [:]
     private var nextSeq: UInt16?
     private var primed = false

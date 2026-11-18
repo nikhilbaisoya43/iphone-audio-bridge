@@ -15,16 +15,27 @@ final class AppState: ObservableObject {
     @Published private(set) var connection: ConnectionInfo?
     @Published private(set) var driverInstalled: Bool
     @Published private(set) var launchAtLogin: Bool
+    @Published private(set) var latencyChoice: LatencyChoice
+    /// Effective profile while a session is active, nil otherwise.
+    @Published private(set) var profile: LatencyProfile?
 
     private let deviceIO = DeviceIO()
     private let volume = VolumeSync()
     private let wifi = WiFiTransport()
     private let usb = USBMux()
+    private let modePolicy = ModePolicy()
+    private var modeTimer: DispatchSourceTimer?
     private var session: Session?
 
     init() {
         driverInstalled = DeviceIO.internalDeviceID() != nil
+        // First launch: start at login by default (user can turn it off in the menu).
+        if !UserDefaults.standard.bool(forKey: "didAutoRegisterLogin") {
+            UserDefaults.standard.set(true, forKey: "didAutoRegisterLogin")
+            try? SMAppService.mainApp.register()
+        }
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        latencyChoice = modePolicy.choice
 
         volume.onChange = { [weak self] v in self?.session?.sendVolume(v) }
         deviceIO.watchDevices { [weak self] in self?.devicesChanged() }
@@ -50,6 +61,13 @@ final class AppState: ObservableObject {
     func disconnect() {
         usb.setPaused(true)     // stays paused until the cable is re-attached
         if let s = session { endSession(s, sendBye: true) }
+    }
+
+    /// Mode picker. Takes effect at once while a session is active.
+    func setLatencyChoice(_ c: LatencyChoice) {
+        modePolicy.choice = c
+        latencyChoice = c
+        modeTick()
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -137,14 +155,19 @@ final class AppState: ObservableObject {
             guard let self = self, self.session === sess else { return }
             self.connection?.name = name
         }
-        guard s.start() else {
+        let initial = modePolicy.begin()
+        guard s.start(profile: initial) else {
             t.send(.bye)
             t.close()
             return
         }
         session = s
         connection = ConnectionInfo(name: remoteName ?? "iPhone", kind: t.kind, rttMs: nil)
+        profile = initial
+        deviceIO.setDriverLatency(frames: initial.driverLatencyFrames)
+        startModeTimer()
         usbLog.info("session start via \(t.kind, privacy: .public)")
+        usbLog.info("profile -> \(initial.label.lowercased(), privacy: .public)")
     }
 
     private func endSession(_ s: Session, sendBye: Bool) {
@@ -152,8 +175,40 @@ final class AppState: ObservableObject {
         if session === s {
             session = nil
             connection = nil
+            profile = nil
+            stopModeTimer()
+            deviceIO.setDriverLatency(frames: LatencyProfile.call.driverLatencyFrames)
         }
         s.stop(sendBye: sendBye)
+    }
+
+    // MARK: - Mode (Auto latency), main queue
+
+    /// Polls the driver's 'mius' every 500 ms while a session is active. A DispatchSource on the
+    /// main queue keeps firing while the menu is open (a run-loop Timer would pause).
+    private func startModeTimer() {
+        stopModeTimer()
+        let t = DispatchSource.makeTimerSource(flags: [.strict], queue: .main)
+        t.schedule(deadline: .now(), repeating: .milliseconds(500), leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in self?.modeTick() }
+        modeTimer = t
+        t.resume()
+    }
+
+    private func stopModeTimer() {
+        modeTimer?.cancel()
+        modeTimer = nil
+    }
+
+    private func modeTick() {
+        guard let s = session else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard modePolicy.evaluate(inputActive: deviceIO.publicInputActive(), now: now) else { return }
+        let p = modePolicy.effective
+        profile = p
+        s.setProfile(p)
+        deviceIO.setDriverLatency(frames: p.driverLatencyFrames)
+        usbLog.info("profile -> \(p.label.lowercased(), privacy: .public)")
     }
 
     private func transportClosed(_ oid: ObjectIdentifier) {

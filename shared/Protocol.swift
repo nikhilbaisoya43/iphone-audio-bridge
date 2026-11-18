@@ -23,6 +23,7 @@ public enum PacketType: UInt8 {
     case ping = 4    // payload: empty; ts = sender clock ms
     case pong = 5    // payload: empty; ts echoed from ping
     case bye = 6
+    case mode = 7   // payload: u8 profile (0 = call, 1 = music) + u16 BE jitter target in ms
 }
 
 public enum PacketFlags {
@@ -72,12 +73,25 @@ public struct Packet: Equatable {
     public static func ping(ts: UInt32) -> Packet { Packet(type: .ping, ts: ts) }
     public static func pong(ts: UInt32) -> Packet { Packet(type: .pong, ts: ts) }
     public static let bye = Packet(type: .bye)
+    public static func mode(profile: UInt8, bufferMs: Int) -> Packet {
+        var p = Data([profile]); p.appendBE(UInt16(clamping: bufferMs))
+        return Packet(type: .mode, payload: p)
+    }
 
     public var helloName: String? { type == .hello ? String(data: payload, encoding: .utf8) : nil }
     public var volumeValue: Float? {
         guard type == .volume, payload.count >= 4 else { return nil }
         let b = [UInt8](payload.prefix(4))
         return Float(bitPattern: UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3]))
+    }
+    public var modeProfile: UInt8? {
+        guard type == .mode, payload.count >= 3 else { return nil }
+        return [UInt8](payload.prefix(3))[0]
+    }
+    public var modeBufferMs: Int? {
+        guard type == .mode, payload.count >= 3 else { return nil }
+        let b = [UInt8](payload.prefix(3))
+        return Int(UInt16(b[1]) << 8 | UInt16(b[2]))
     }
 }
 
