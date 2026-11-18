@@ -16,8 +16,7 @@ void ConnectionControl::Register()
 
 CFStringRef ConnectionControl::Get() const
 {
-    const bool connected = plugin_->HasDevice(devices_.publicDevice);
-    return CFStringCreateCopy(kCFAllocatorDefault, connected ? CFSTR("1") : CFSTR("0"));
+    return CreateFlagString(plugin_->HasDevice(devices_.publicDevice));
 }
 
 void ConnectionControl::Set(CFStringRef value)

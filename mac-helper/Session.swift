@@ -14,14 +14,12 @@ final class Session {
     private var timer: DispatchSourceTimer?
     private var stopped = false                      // guarded by q
     private var ended = false                        // guarded by q
-    private var encoder: OpusEncoder?
-    private var decoder: OpusDecoder?
-    private var profile: LatencyProfile = .music   // guarded by q
+    private var encoder: OpusEncoder?                // guarded by q; nil -> PCM16
+    private var decoder: OpusDecoder?                // guarded by q; nil -> incoming Opus is dropped
+    private var profile: LatencyProfile = .music     // guarded by q
     private let jitter = JitterBuffer(targetDepth: 3, maxDepth: 10)
+    private var link = LinkKeeper(now: 0, pingImmediately: true)   // guarded by q
     private var seq: UInt16 = 0
-    private var lastRx: UInt32 = 0
-    private var lastPing: UInt32 = 0
-    private var pingTs: UInt32?
     private let scratch = UnsafeMutablePointer<Float>.allocate(capacity: IAB.frameSamples * IAB.speakerChannels)
     private let silence = [Float](repeating: 0, count: IAB.frameSamples)
     /// Property transport ('pcmo'/'pcmi'). nil = old driver: the IOProc fallback moves the audio instead.
@@ -44,8 +42,6 @@ final class Session {
     /// Sets up codecs and the tick timer, then shows the public device (conn=1) and sends hello and the mode.
     /// Audio moves through PropertyAudio; the old IOProc is used only when the driver lacks the properties.
     func start(profile: LatencyProfile, micNeeded: Bool) -> Bool {
-        let enc = OpusEncoder(channels: IAB.speakerChannels, bitRate: profile.bitRate)   // nil -> PCM16 fallback
-        let dec = OpusDecoder(channels: IAB.micChannels)       // nil -> incoming Opus packets are dropped
         let pa = PropertyAudio(internalDevice: DeviceIO.internalDeviceID() ?? AudioObjectID(kAudioObjectUnknown))
         usesIOProcFallback = pa == nil
         if pa == nil && !Session.loggedFallback {
@@ -55,23 +51,16 @@ final class Session {
         deviceIO.speakerRing.clear()
         deviceIO.micRing.clear()
         q.sync {
-            encoder = enc
-            decoder = dec
+            encoder = OpusEncoder(channels: IAB.speakerChannels, bitRate: profile.bitRate)
+            decoder = OpusDecoder(channels: IAB.micChannels)
             propAudio = pa
             self.micNeeded = micNeeded
             micPacer = MicPacer()
             self.profile = profile
-            lastRx = iabNowMs()
-            lastPing = 0
-            pingTs = nil
-            let t = DispatchSource.makeTimerSource(queue: q)
-            t.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(5))
-            t.setEventHandler { [weak self] in self?.tick() }
-            timer = t
-            t.resume()
+            link = LinkKeeper(now: iabNowMs(), pingImmediately: true)
+            timer = makeSessionTimer(queue: q) { [weak self] in self?.tick() }
         }
-        let ok = deviceIO.setConn(true)
-        guard ok else {
+        guard deviceIO.setConn(true) else {
             deviceIO.setConn(false)
             q.sync {
                 timer?.cancel()
@@ -139,23 +128,16 @@ final class Session {
 
     private func process(_ p: Packet) {
         guard !stopped else { return }
-        lastRx = iabNowMs()
+        link.heard(at: iabNowMs())
         switch p.type {
         case .audio:
-            let frame: [Float]?
-            if p.flags & PacketFlags.pcm16 != 0 {
-                let f = PCM16.decode(p.payload)
-                frame = f.count == IAB.frameSamples * IAB.micChannels ? f : nil
-            } else {
-                frame = decoder?.decode(p.payload)
+            if let f = decodeAudio(p, channels: IAB.micChannels, decoder: decoder) {
+                jitter.insert(seq: p.seq, samples: f)
             }
-            if let f = frame { jitter.insert(seq: p.seq, samples: f) }
         case .ping:
             transport.send(.pong(ts: p.ts))
         case .pong:
-            if let t = pingTs, t == p.ts {
-                pingTs = nil
-                let rtt = Int(iabNowMs() &- t)
+            if let rtt = link.rtt(pongTs: p.ts, at: iabNowMs()) {
                 onMain { s in s.onRTT?(s, rtt) }
             }
         case .hello:
@@ -171,66 +153,52 @@ final class Session {
 
     private func tick() {
         guard !stopped else { return }
-        let frame = IAB.frameSamples
         let now = iabNowMs()
-
         // Uplink, property path: drain Mac audio from the driver, only while the public device runs (+ tail).
         if let pa = propAudio, deviceIO.speakerGate.isOpen(now: ProcessInfo.processInfo.systemUptime) {
             pa.pullSpeaker(into: deviceIO.speakerRing)
         }
+        sendSpeakerFrames()
+        if let pa = propAudio {
+            pushMicFrames(to: pa, now: now)
+        } else {
+            fillMicRingFromJitter()
+        }
+        if let ts = link.pingIfDue(at: now) {
+            transport.send(.ping(ts: ts))
+        }
+        if link.isSilent(at: now) {
+            report("timeout")
+        }
+    }
 
-        // Uplink: Mac system audio (stereo) -> Opus -> phone.
-        let n = frame * IAB.speakerChannels
+    /// Uplink: Mac system audio (stereo) -> Opus (or PCM16) -> phone, one frame per loop pass.
+    private func sendSpeakerFrames() {
+        let n = IAB.frameSamples * IAB.speakerChannels
         while deviceIO.speakerRing.available >= n {
             deviceIO.speakerRing.read(into: scratch, count: n)
             // Silence suppression (DTX): silent frames are neither sent nor counted in seq, so the phone
             // sees contiguous seq numbers, under-runs during the gap and re-primes its jitter buffer.
             if Session.isSilent(scratch, count: n) { continue }
-            if let enc = encoder, let data = enc.encode(scratch) {
-                transport.send(.audio(seq: seq, ts: iabNowMs(), payload: data))
-            } else {
-                transport.send(.audio(seq: seq, ts: iabNowMs(), payload: PCM16.encode(scratch, count: n),
-                                      flags: PacketFlags.pcm16))
-            }
+            transport.send(.audioFrame(scratch, channels: IAB.speakerChannels, encoder: encoder,
+                                       seq: seq, ts: iabNowMs()))
             seq &+= 1
         }
+    }
 
-        if let pa = propAudio {
-            // Downlink, property path: push jitter frames to the driver at the nominal rate.
-            // Only while the Mac apps read the iPhone mic; otherwise the pacer just resets.
-            let due = micPacer.framesDue(nowMs: now, enabled: micNeeded)
-            for _ in 0..<due {
-                switch jitter.pop() {
-                case .frame(let f):
-                    f.withUnsafeBufferPointer { _ = pa.pushMic($0.baseAddress!, count: f.count) }
-                case .missing:
-                    silence.withUnsafeBufferPointer { _ = pa.pushMic($0.baseAddress!, count: frame) }
-                case .empty:
-                    break
-                }
-            }
-        } else {
-            // Downlink, fallback: jitter buffer -> micRing, keeping ~60 ms queued (read by the IOProc).
-            pump: while deviceIO.micRing.available < frame * 3 {
-                switch jitter.pop() {
-                case .frame(let f):
-                    f.withUnsafeBufferPointer { _ = deviceIO.micRing.write($0.baseAddress!, count: f.count) }
-                case .missing:
-                    silence.withUnsafeBufferPointer { _ = deviceIO.micRing.write($0.baseAddress!, count: frame) }
-                case .empty:
-                    break pump
-                }
-            }
+    /// Downlink, property path: push jitter frames to the driver at the nominal rate.
+    /// Only while the Mac apps read the iPhone mic; otherwise the pacer just resets.
+    private func pushMicFrames(to pa: PropertyAudio, now: UInt32) {
+        for _ in 0..<micPacer.framesDue(nowMs: now, enabled: micNeeded) {
+            guard let f = jitter.next(silence: silence) else { continue }
+            pa.pushMic(f)
         }
+    }
 
-        // Keepalive: ping every 1 s; no traffic for 5 s ends the session.
-        if now &- lastPing >= 1000 {
-            lastPing = now
-            pingTs = now
-            transport.send(.ping(ts: now))
-        }
-        if now &- lastRx > 5000 {
-            report("timeout")
+    /// Downlink, fallback: jitter buffer -> micRing, keeping ~60 ms queued (read by the IOProc).
+    private func fillMicRingFromJitter() {
+        while deviceIO.micRing.available < IAB.frameSamples * 3, let f = jitter.next(silence: silence) {
+            deviceIO.micRing.write(f)
         }
     }
 

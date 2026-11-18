@@ -19,43 +19,30 @@ final class VolumeSync {
         guard let dev = found, let addr = VolumeSync.volumeAddress(dev) else { return }
         device = dev
         address = addr
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.emit()
-        }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.emit() }
         listener = block
-        _ = AudioObjectAddPropertyListenerBlock(dev, &address, DispatchQueue.main, block)
+        HAL.listen(dev, addr, block)
         emit()
     }
 
     private func detach() {
         if let dev = device, let block = listener {
-            var a = address
-            _ = AudioObjectRemovePropertyListenerBlock(dev, &a, DispatchQueue.main, block)
+            HAL.unlisten(dev, address, block)
         }
         device = nil
         listener = nil
     }
 
     private func emit() {
-        guard let dev = device, let v = readVolume(dev) else { return }
+        guard let dev = device, let v = HAL.value(dev, address, initial: Float32(0)) else { return }
         onChange?(v)
-    }
-
-    private func readVolume(_ dev: AudioObjectID) -> Float? {
-        var a = address
-        var value: Float32 = 0
-        var size = UInt32(MemoryLayout<Float32>.size)
-        guard AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &value) == noErr else { return nil }
-        return value
     }
 
     /// Output-scope volume scalar: element main first, then channel 1.
     private static func volumeAddress(_ dev: AudioObjectID) -> AudioObjectPropertyAddress? {
         for element in [kAudioObjectPropertyElementMain, AudioObjectPropertyElement(1)] {
-            let a = DeviceIO.addr(kAudioDevicePropertyVolumeScalar,
-                                  scope: kAudioDevicePropertyScopeOutput, element: element)
-            var probe = a
-            if AudioObjectHasProperty(dev, &probe) { return a }
+            let a = HAL.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
+            if HAL.has(dev, a) { return a }
         }
         return nil
     }

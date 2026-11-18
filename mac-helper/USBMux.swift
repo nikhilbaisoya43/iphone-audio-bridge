@@ -97,9 +97,7 @@ final class StreamTransport: Transport {
     private let deframer = StreamFramer.Deframer()
 
     init(fd: Int32) {
-        self.fd = fd
-        var one: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        self.fd = fd   // SO_NOSIGPIPE is already set by usbmuxSocket()
     }
 
     /// Starts the blocking read thread. Install onPacket/onClose before calling.

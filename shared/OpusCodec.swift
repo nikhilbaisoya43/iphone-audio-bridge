@@ -42,14 +42,7 @@ public final class OpusEncoder {
         inBuf.floatChannelData![0].update(from: samples, count: n)
         outBuf.packetCount = 0
         outBuf.byteLength = 0
-        var fed = false
-        var err: NSError?
-        let status = converter.convert(to: outBuf, error: &err) { _, outStatus in
-            if fed { outStatus.pointee = .noDataNow; return nil }
-            fed = true
-            outStatus.pointee = .haveData
-            return self.inBuf
-        }
+        let status = convertOnce(converter, to: outBuf, from: inBuf)
         guard status != .error, outBuf.packetCount > 0 else { return nil }
         let size = outBuf.packetDescriptions.map { Int($0[0].mDataByteSize) } ?? Int(outBuf.byteLength)
         guard size > 0 else { return nil }
@@ -83,20 +76,25 @@ public final class OpusDecoder {
         inBuf.packetDescriptions?[0] = AudioStreamPacketDescription(
             mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count))
         outBuf.frameLength = 0
-        var fed = false
-        var err: NSError?
-        let status = converter.convert(to: outBuf, error: &err) { _, outStatus in
-            if fed { outStatus.pointee = .noDataNow; return nil }
-            fed = true
-            outStatus.pointee = .haveData
-            return self.inBuf
-        }
+        let status = convertOnce(converter, to: outBuf, from: inBuf)
         guard status != .error, outBuf.frameLength > 0 else { return nil }
         let n = Int(outBuf.frameLength) * channels
         var out = [Float](repeating: 0, count: IAB.frameSamples * channels)
         let m = min(n, out.count)
         out.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: outBuf.floatChannelData![0], count: m) }
         return out
+    }
+}
+
+/// One conversion pass that supplies `input` once; a second request reports no data.
+func convertOnce(_ conv: AVAudioConverter, to out: AVAudioBuffer, from input: AVAudioBuffer) -> AVAudioConverterOutputStatus {
+    var fed = false
+    var err: NSError?
+    return conv.convert(to: out, error: &err) { _, inStatus in
+        if fed { inStatus.pointee = .noDataNow; return nil }
+        fed = true
+        inStatus.pointee = .haveData
+        return input
     }
 }
 

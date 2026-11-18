@@ -252,12 +252,11 @@ final class AudioEngine: ObservableObject {
     }
 
     private func buildPlayback(on eng: AVAudioEngine) throws {
-        let fmt: AVAudioFormat? = AVAudioFormat(
+        guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: IAB.sampleRate,
             channels: AVAudioChannelCount(IAB.speakerChannels),
-            interleaved: false)
-        guard let format = fmt else { throw AudioError.format }
+            interleaved: false) else { throw AudioError.format }
 
         // Locals only: the render block must not capture self.
         let ring = speakerRing
@@ -295,12 +294,11 @@ final class AudioEngine: ObservableObject {
         let inFmt = input.outputFormat(forBus: 0)
         guard inFmt.sampleRate > 0, inFmt.channelCount > 0 else { throw AudioError.noInput }
 
-        let monoOpt: AVAudioFormat? = AVAudioFormat(
+        guard let mono = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: IAB.sampleRate,
             channels: AVAudioChannelCount(IAB.micChannels),
-            interleaved: false)
-        guard let mono = monoOpt else { throw AudioError.format }
+            interleaved: false) else { throw AudioError.format }
 
         let direct = inFmt.sampleRate == IAB.sampleRate
             && inFmt.channelCount == 1
@@ -309,23 +307,12 @@ final class AudioEngine: ObservableObject {
         let converter: AVAudioConverter? = direct ? nil : AVAudioConverter(from: inFmt, to: mono)
         if !direct && converter == nil { throw AudioError.format }
 
-        let outOpt: AVAudioPCMBuffer? = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8192)
-        guard let outBuf = outOpt else { throw AudioError.format }
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8192) else { throw AudioError.format }
 
         let ring = micRing
         input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { buffer, _ in
             if let conv = converter {
-                var err: NSError?
-                var fed = false
-                _ = conv.convert(to: outBuf, error: &err) { _, status in
-                    if fed {
-                        status.pointee = .noDataNow
-                        return nil
-                    }
-                    fed = true
-                    status.pointee = .haveData
-                    return buffer
-                }
+                _ = convertOnce(conv, to: outBuf, from: buffer)
                 guard let ch = outBuf.floatChannelData, outBuf.frameLength > 0 else { return }
                 _ = ring.write(ch[0], count: Int(outBuf.frameLength), realtime: true)
             } else if let ch = buffer.floatChannelData {
@@ -375,8 +362,7 @@ final class AudioEngine: ObservableObject {
     }
 
     private func updateWiredState() {
-        let wired: [AVAudioSession.Port] = [.headphones, .usbAudio, .lineOut]
-        hasWiredOutput = avSession.currentRoute.outputs.contains { wired.contains($0.portType) }
+        hasWiredOutput = avSession.currentRoute.outputs.contains { [.headphones, .usbAudio, .lineOut].contains($0.portType) }
     }
 
     // MARK: - System notifications (delivered on the main queue)

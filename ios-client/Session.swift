@@ -26,15 +26,14 @@ final class Session: ObservableObject {
 
     private var transport: Transport?
     private var timer: DispatchSourceTimer?
-    private var tickCount = 0
     private var live = false
     private var encoder: OpusEncoder?
     private var decoder: OpusDecoder?
     private var jitter = JitterBuffer()
+    private var link = LinkKeeper(now: 0, pingImmediately: false)
     private var micSeq: UInt16 = 0
     private var micWanted = false           // Mac says an app reads the iPhone mic: capture and send
     private var bufferDepth = 0             // jitter target in frames; a change re-primes the buffer
-    private var lastRx: UInt32 = 0
     private var micFrame = [Float](repeating: 0, count: IAB.frameSamples)
     private let silence = [Float](repeating: 0, count: IAB.frameSamples * IAB.speakerChannels)
 
@@ -70,7 +69,7 @@ final class Session: ObservableObject {
     private func begin(_ t: Transport, macName name: String?) {
         transport = t
         live = false
-        lastRx = iabNowMs()
+        link = LinkKeeper(now: iabNowMs(), pingImmediately: false)
         t.onPacket = { [weak self] p in self?.handle(p) }
         t.onClose = { [weak self, weak t] in
             guard let self = self, let t = t, self.transport === t else { return }
@@ -78,8 +77,7 @@ final class Session: ObservableObject {
             self.ui { self.lastError = "\(t.kind) link closed" }
         }
 
-        let enc = OpusEncoder(channels: IAB.micChannels)
-        encoder = enc
+        encoder = OpusEncoder(channels: IAB.micChannels)
         decoder = OpusDecoder(channels: IAB.speakerChannels)
         jitter.reset()
         micSeq = 0
@@ -99,7 +97,7 @@ final class Session: ObservableObject {
         }
 
         t.send(.hello(name: UIDevice.current.name))
-        startTimer()
+        timer = makeSessionTimer(queue: queue) { [weak self] in self?.onTick() }
     }
 
     private func teardown(sendBye: Bool) {
@@ -132,14 +130,6 @@ final class Session: ObservableObject {
         }
     }
 
-    private func startTimer() {
-        let tm = DispatchSource.makeTimerSource(queue: queue)
-        tm.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(5))
-        tm.setEventHandler { [weak self] in self?.onTick() }
-        timer = tm
-        tm.resume()
-    }
-
     private func markLive() {
         guard !live else { return }
         live = true
@@ -149,7 +139,7 @@ final class Session: ObservableObject {
     // MARK: - Incoming (queue)
 
     private func handle(_ p: Packet) {
-        lastRx = iabNowMs()
+        link.heard(at: iabNowMs())
         switch p.type {
         case .hello:
             markLive()
@@ -158,13 +148,7 @@ final class Session: ObservableObject {
             }
         case .audio:
             markLive()
-            let samples: [Float]?
-            if (p.flags & PacketFlags.pcm16) != 0 {
-                samples = PCM16.decode(p.payload)
-            } else {
-                samples = decoder?.decode(p.payload)
-            }
-            if let s = samples, s.count == IAB.frameSamples * IAB.speakerChannels {
+            if let s = decodeAudio(p, channels: IAB.speakerChannels, decoder: decoder) {
                 jitter.insert(seq: p.seq, samples: s)
             }
         case .volume:
@@ -177,33 +161,38 @@ final class Session: ObservableObject {
         case .ping:
             transport?.send(.pong(ts: p.ts))
         case .pong:
+            // Any pong counts (no match against the last ping, unlike the Mac).
             let rtt = Int(iabNowMs() &- p.ts)
             ui { self.rttMs = rtt }
         case .mode:
-            guard let profile = p.modeProfile, let ms = p.modeBufferMs else { break }
-            // Jitter target: frames to hold before playback (20 ms each), and a cap that trims
-            // the buffer back to the target if it grows past it.
-            let depth = max(2, ms / 20)
-            // reset() re-primes at the new target. Changing targetDepth alone does nothing
-            // while the buffer is already primed, so the new delay would never take effect.
-            // The Mac also sends .mode when only the mic flag changes; that must not re-prime playback.
-            if depth != bufferDepth {
-                jitter.reset()
-                jitter.targetDepth = depth
-                jitter.maxDepth = depth * 2 + 5
-                bufferDepth = depth
-            }
-            // Mic: from the Mac's flag, or for older Macs (3-byte mode) the call profile.
-            let need = p.modeMicNeeded ?? (profile == 0)
-            micWanted = need
-            let name = profile == 0 ? "Call" : "Music"
-            ui {
-                self.modeLabel = "\(name) (\(ms) ms)"
-                self.audio.setMicEnabled(need)
-            }
+            applyMode(p)
         case .bye:
             teardown(sendBye: false)
             ui { self.lastError = "Mac disconnected" }
+        }
+    }
+
+    private func applyMode(_ p: Packet) {
+        guard let profile = p.modeProfile, let ms = p.modeBufferMs else { return }
+        // Jitter target: frames to hold before playback (20 ms each), and a cap that trims
+        // the buffer back to the target if it grows past it.
+        let depth = max(2, ms / 20)
+        // reset() re-primes at the new target. Changing targetDepth alone does nothing
+        // while the buffer is already primed, so the new delay would never take effect.
+        // The Mac also sends .mode when only the mic flag changes; that must not re-prime playback.
+        if depth != bufferDepth {
+            jitter.reset()
+            jitter.targetDepth = depth
+            jitter.maxDepth = depth * 2 + 5
+            bufferDepth = depth
+        }
+        // Mic: from the Mac's flag, or for older Macs (3-byte mode) the call profile.
+        let need = p.modeMicNeeded ?? (profile == 0)
+        micWanted = need
+        let name = profile == 0 ? "Call" : "Music"
+        ui {
+            self.modeLabel = "\(name) (\(ms) ms)"
+            self.audio.setMicEnabled(need)
         }
     }
 
@@ -220,47 +209,29 @@ final class Session: ObservableObject {
             _ = micFrame.withUnsafeMutableBufferPointer { buf in
                 audio.micRing.read(into: buf.baseAddress!, count: IAB.frameSamples)
             }
-            var payload: Data?
-            var flags: UInt8 = 0
-            if let enc = encoder {
-                payload = micFrame.withUnsafeBufferPointer { enc.encode($0.baseAddress!) }
+            let packet = micFrame.withUnsafeBufferPointer {
+                Packet.audioFrame($0.baseAddress!, channels: IAB.micChannels, encoder: encoder,
+                                  seq: micSeq, ts: iabNowMs())
             }
-            if payload == nil {
-                // No Opus encoder (or it failed for this frame): send PCM16 and mark the packet.
-                flags = PacketFlags.pcm16
-                payload = micFrame.withUnsafeBufferPointer { PCM16.encode($0.baseAddress!, count: IAB.frameSamples) }
-            }
-            guard let data = payload else { continue }
-            t.send(.audio(seq: micSeq, ts: iabNowMs(), payload: data, flags: flags))
+            t.send(packet)
             micSeq &+= 1
         }
 
         // (b) Jitter buffer -> speaker ring, keeping ~60 ms queued.
         let threshold = IAB.frameSamples * IAB.speakerChannels * 3
-        drain: while audio.speakerRing.available < threshold {
-            switch jitter.pop() {
-            case .frame(let f):
-                writeSpeaker(f)
-            case .missing:
-                writeSpeaker(silence)
-            case .empty:
-                break drain
-            }
+        while audio.speakerRing.available < threshold, let f = jitter.next(silence: silence) {
+            audio.speakerRing.write(f)
         }
 
         // (c) Keepalive and liveness.
-        tickCount += 1
-        if tickCount % 100 == 0 {          // ping about every 1 s at the 10 ms tick
-            t.send(.ping(ts: iabNowMs()))
+        let now = iabNowMs()
+        if let ts = link.pingIfDue(at: now) {
+            t.send(.ping(ts: ts))
         }
-        if iabNowMs() &- lastRx > 5_000 {
+        if link.isSilent(at: now) {
             teardown(sendBye: false)
             ui { self.lastError = "No data from Mac for 5 s" }
         }
-    }
-
-    private func writeSpeaker(_ f: [Float]) {
-        _ = f.withUnsafeBufferPointer { audio.speakerRing.write($0.baseAddress!, count: $0.count) }
     }
 
     private func ui(_ block: @escaping () -> Void) {

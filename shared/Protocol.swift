@@ -52,13 +52,10 @@ public struct Packet: Equatable {
     }
 
     public static func decode(_ d: Data) -> Packet? {
-        guard d.count >= IAB.headerSize else { return nil }
-        let b = [UInt8](d.prefix(IAB.headerSize))
-        let magic = UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])
-        guard magic == IAB.magic, let type = PacketType(rawValue: b[4]) else { return nil }
-        let seq = UInt16(b[6]) << 8 | UInt16(b[7])
-        let ts = UInt32(b[8]) << 24 | UInt32(b[9]) << 16 | UInt32(b[10]) << 8 | UInt32(b[11])
-        return Packet(type: type, flags: b[5], seq: seq, ts: ts, payload: Data(d.dropFirst(IAB.headerSize)))
+        guard d.count >= IAB.headerSize, d.beInt(at: 0, UInt32.self) == IAB.magic,
+              let type = PacketType(rawValue: d[d.startIndex + 4]) else { return nil }
+        return Packet(type: type, flags: d[d.startIndex + 5], seq: d.beInt(at: 6, UInt16.self),
+                      ts: d.beInt(at: 8, UInt32.self), payload: Data(d.dropFirst(IAB.headerSize)))
     }
 
     // Convenience constructors
@@ -80,22 +77,20 @@ public struct Packet: Equatable {
     public var helloName: String? { type == .hello ? String(data: payload, encoding: .utf8) : nil }
     public var volumeValue: Float? {
         guard type == .volume, payload.count >= 4 else { return nil }
-        let b = [UInt8](payload.prefix(4))
-        return Float(bitPattern: UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3]))
+        return Float(bitPattern: payload.beInt(at: 0, UInt32.self))
     }
     public var modeProfile: UInt8? {
         guard type == .mode, payload.count >= 3 else { return nil }
-        return [UInt8](payload.prefix(3))[0]
+        return payload[payload.startIndex]
     }
     public var modeBufferMs: Int? {
         guard type == .mode, payload.count >= 3 else { return nil }
-        let b = [UInt8](payload.prefix(3))
-        return Int(UInt16(b[1]) << 8 | UInt16(b[2]))
+        return Int(payload.beInt(at: 1, UInt16.self))
     }
     /// nil when the payload has no flags byte (3-byte mode from an older Mac).
     public var modeMicNeeded: Bool? {
         guard type == .mode, payload.count >= 4 else { return nil }
-        return [UInt8](payload.prefix(4))[3] & 0x01 != 0
+        return payload[payload.startIndex + 3] & 0x01 != 0
     }
 }
 
@@ -139,5 +134,14 @@ extension Data {
     mutating func appendBE<T: FixedWidthInteger>(_ v: T) {
         var be = v.bigEndian
         Swift.withUnsafeBytes(of: &be) { append(contentsOf: $0) }
+    }
+
+    /// Big-endian integer starting `offset` bytes after the first byte (the caller checks the length).
+    func beInt<T: FixedWidthInteger>(at offset: Int, _ type: T.Type) -> T {
+        var v: T = 0
+        for i in 0..<MemoryLayout<T>.size {
+            v = v << 8 | T(self[startIndex + offset + i])
+        }
+        return v
     }
 }

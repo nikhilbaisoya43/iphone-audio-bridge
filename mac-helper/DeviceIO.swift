@@ -71,14 +71,8 @@ final class DeviceIO {
 
     // MARK: - Lookup
 
-    static func addr(_ selector: AudioObjectPropertySelector,
-                     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
-                     element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
-    }
-
     static func deviceID(uid: String) -> AudioObjectID? {
-        var a = addr(kAudioHardwarePropertyTranslateUIDToDevice)
+        var a = HAL.address(kAudioHardwarePropertyTranslateUIDToDevice)
         var cfUID = uid as CFString
         var dev = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
@@ -94,10 +88,9 @@ final class DeviceIO {
 
     /// Calls `handler` on the main queue whenever the system device list changes.
     func watchDevices(_ handler: @escaping () -> Void) {
-        var a = DeviceIO.addr(kAudioHardwarePropertyDevices)
         let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
         deviceListBlock = block
-        _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, DispatchQueue.main, block)
+        HAL.listen(AudioObjectID(kAudioObjectSystemObject), HAL.address(kAudioHardwarePropertyDevices), block)
     }
 
     // MARK: - Session IO (main queue)
@@ -133,9 +126,9 @@ final class DeviceIO {
         if dev != nil && dev == publicDevice { reevaluate(); return }
         detachPublic()
         guard let d = dev else { reevaluate(); return }
-        var a = DeviceIO.addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        let a = HAL.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.reevaluate() }
-        guard AudioObjectAddPropertyListenerBlock(d, &a, DispatchQueue.main, block) == noErr else {
+        guard HAL.listen(d, a, block) == noErr else {
             reevaluate()
             return
         }
@@ -146,8 +139,7 @@ final class DeviceIO {
 
     private func detachPublic() {
         if let d = publicDevice, let block = runningBlock {
-            var a = DeviceIO.addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
-            AudioObjectRemovePropertyListenerBlock(d, &a, DispatchQueue.main, block)
+            HAL.unlisten(d, HAL.address(kAudioDevicePropertyDeviceIsRunningSomewhere), block)
         }
         publicDevice = nil
         runningBlock = nil
@@ -155,11 +147,7 @@ final class DeviceIO {
 
     private func isPublicRunning() -> Bool {
         guard let d = publicDevice else { return false }
-        var a = DeviceIO.addr(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        var running: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(d, &a, 0, nil, &size, &running) == noErr else { return false }
-        return running != 0
+        return (HAL.value(d, HAL.address(kAudioDevicePropertyDeviceIsRunningSomewhere), initial: UInt32(0)) ?? 0) != 0
     }
 
     /// Follows the public device's running state. While it runs: sending is on, the speaker pull is open,
@@ -195,38 +183,25 @@ final class DeviceIO {
     /// Sets the driver's 'conn' property on the internal device: "1" shows the public device, "0" hides it.
     @discardableResult
     func setConn(_ on: Bool) -> Bool {
-        writeCFString(DeviceIO.connSelector, on ? "1" : "0")
+        writeString(DeviceIO.connSelector, on ? "1" : "0")
     }
 
     /// Sets the public output latency (frames) via 'ltcy'. The driver applies it to the output stream.
     @discardableResult
     func setDriverLatency(frames: UInt32) -> Bool {
-        writeCFString(DeviceIO.ltcySelector, String(frames))
+        writeString(DeviceIO.ltcySelector, String(frames))
     }
 
     /// True if some client read the public device's input in the last 500 ms ('mius' = "1").
     func publicInputActive() -> Bool {
         guard let dev = DeviceIO.internalDeviceID() else { return false }
-        var a = DeviceIO.addr(DeviceIO.miusSelector)
-        var ref: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        let st = AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &ref)
-        // The driver returns a +1 CFString; takeRetainedValue() hands ownership to us.
-        guard st == noErr, let value = ref?.takeRetainedValue() else { return false }
-        return (value as String) == "1"
+        let r: (status: OSStatus, value: CFString?) = HAL.retained(dev, HAL.address(DeviceIO.miusSelector))
+        return r.status == noErr && (r.value as String?) == "1"
     }
 
-    /// Writes a CFString custom property on the internal device. The driver reads a CFStringRef
-    /// (pointer-sized) from the data buffer.
-    private func writeCFString(_ selector: AudioObjectPropertySelector, _ s: String) -> Bool {
+    private func writeString(_ selector: AudioObjectPropertySelector, _ s: String) -> Bool {
         guard let dev = DeviceIO.internalDeviceID() else { return false }
-        var a = DeviceIO.addr(selector)
-        let value = s as CFString
-        var ref = Unmanaged.passUnretained(value)
-        let st = withExtendedLifetime(value) {
-            AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(MemoryLayout<CFString>.size), &ref)
-        }
-        return st == noErr
+        return HAL.setObject(dev, HAL.address(selector), s as CFString) == noErr
     }
 
     // MARK: - IOProc (FALLBACK ONLY: used when the driver lacks 'pcmo'/'pcmi', see Session.start)

@@ -10,6 +10,8 @@
 #include <aspl/MuteControl.hpp>
 #include <aspl/Plugin.hpp>
 
+#include <CoreFoundation/CoreFoundation.h>
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -18,6 +20,12 @@
 namespace iphoneaudio {
 
 constexpr UInt32 kSampleRate = 48000;
+
+// "1"/"0" value of the flag properties ('conn', 'mius'); the caller owns the string.
+inline CFStringRef CreateFlagString(bool on)
+{
+    return CFStringCreateCopy(kCFAllocatorDefault, on ? CFSTR("1") : CFSTR("0"));
+}
 
 constexpr char kPublicDeviceName[] = "iPhone Speaker & Mic";
 constexpr char kPublicDeviceManufacturer[] = "Hasslefree";

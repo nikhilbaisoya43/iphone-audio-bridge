@@ -39,7 +39,7 @@ CFStringRef ModeControl::GetInputActive() const
         const std::uint64_t elapsed = now >= last ? now - last : 0;
         active = elapsed < activeWindowTicks_;
     }
-    return CFStringCreateCopy(kCFAllocatorDefault, active ? CFSTR("1") : CFSTR("0"));
+    return CreateFlagString(active);
 }
 
 CFStringRef ModeControl::GetLatency() const

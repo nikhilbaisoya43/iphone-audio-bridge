@@ -61,6 +61,11 @@ public final class PCMRing {
     }
 
     public func clear() { os_unfair_lock_lock(lock); readPos = 0; count = 0; os_unfair_lock_unlock(lock) }
+
+    @discardableResult
+    public func write(_ samples: [Float]) -> Bool {
+        samples.withUnsafeBufferPointer { $0.isEmpty ? true : write($0.baseAddress!, count: $0.count) }
+    }
 }
 
 /// Adaptive-ish jitter buffer for 20 ms frames. Not thread-safe: use from one queue.
@@ -106,6 +111,15 @@ public final class JitterBuffer {
         if frames.isEmpty { primed = false; return .empty } // underrun: re-buffer
         nextSeq = n &+ 1
         return .missing
+    }
+
+    /// Next frame to play: the buffered frame, `silence` for a missing one, or nil when not ready.
+    public func next(silence: [Float]) -> [Float]? {
+        switch pop() {
+        case .frame(let f): return f
+        case .missing: return silence
+        case .empty: return nil
+        }
     }
 
     public func reset() { frames.removeAll(); nextSeq = nil; primed = false; lastInsertMs = nil }

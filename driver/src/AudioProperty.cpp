@@ -46,10 +46,7 @@ CFPropertyListRef AudioControl::GetDrained()
     CFDataRef data = CFDataCreate(kCFAllocatorDefault,
         reinterpret_cast<const UInt8*>(buf.data()),
         static_cast<CFIndex>(samples * sizeof(float)));
-    if (data == nullptr) {
-        data = CFDataCreate(kCFAllocatorDefault, nullptr, 0);
-    }
-    return data;
+    return data != nullptr ? data : GetEmpty();
 }
 
 CFPropertyListRef AudioControl::GetEmpty() const

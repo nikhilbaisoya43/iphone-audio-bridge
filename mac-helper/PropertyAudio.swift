@@ -39,8 +39,7 @@ final class PropertyAudio {
     init?(internalDevice: AudioObjectID) {
         guard internalDevice != AudioObjectID(kAudioObjectUnknown) else { return nil }
         for selector in [PropertyAudio.pcmOutSelector, PropertyAudio.pcmInSelector] {
-            var a = PropertyAudio.address(selector)
-            guard AudioObjectHasProperty(internalDevice, &a) else { return nil }
+            guard HAL.has(internalDevice, HAL.address(selector)) else { return nil }
         }
         device = internalDevice
         scratch = .allocate(capacity: PropertyAudio.maxReadFloats)
@@ -68,36 +67,27 @@ final class PropertyAudio {
     func pushMic(_ samples: UnsafePointer<Float>, count: Int) -> Bool {
         guard count > 0 else { return true }
         guard let data = PropertyAudio.makeFloatData(samples, count: count) else { return false }
-        var a = PropertyAudio.address(PropertyAudio.pcmInSelector)
-        var ref = Unmanaged.passUnretained(data)
-        let st = withExtendedLifetime(data) {
-            AudioObjectSetPropertyData(device, &a, 0, nil,
-                                       UInt32(MemoryLayout<CFPropertyList>.size), &ref)
-        }
+        let st = HAL.setObject(device, HAL.address(PropertyAudio.pcmInSelector), data)
         if st != noErr { report(st, "set pcmi") }
         return st == noErr
+    }
+
+    @discardableResult
+    func pushMic(_ samples: [Float]) -> Bool {
+        samples.withUnsafeBufferPointer { $0.isEmpty ? true : pushMic($0.baseAddress!, count: $0.count) }
     }
 
     // MARK: - Driver access
 
     private func readOutput() -> CFData? {
-        var a = PropertyAudio.address(PropertyAudio.pcmOutSelector)
-        var ref: Unmanaged<CFData>?
-        var size = UInt32(MemoryLayout<CFPropertyList>.size)
-        let st = AudioObjectGetPropertyData(device, &a, 0, nil, &size, &ref)
-        guard st == noErr else { report(st, "get pcmo"); return nil }
-        // The driver returns a +1 CFData; takeRetainedValue() hands ownership to us.
-        return ref?.takeRetainedValue()
+        let r: (status: OSStatus, value: CFData?) = HAL.retained(device, HAL.address(PropertyAudio.pcmOutSelector))
+        if r.status != noErr { report(r.status, "get pcmo") }
+        return r.value
     }
 
     private func report(_ st: OSStatus, _ what: String) {
         guard reported.insert(st).inserted else { return }
         PropertyAudio.log.error("\(what, privacy: .public) failed, OSStatus \(st, privacy: .public)")
-    }
-
-    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
-                                   mElement: kAudioObjectPropertyElementMain)
     }
 
     // MARK: - Pure helpers (internal for tests)
