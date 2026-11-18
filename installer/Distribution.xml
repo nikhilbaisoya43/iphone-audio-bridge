@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- @VERSION@ is replaced by installer/build_pkg.sh with $VERSION. -->
+<installer-gui-script minSpecVersion="2">
+    <title>iPhone Speaker &amp; Mic</title>
+    <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
+    <allowed-os-versions>
+        <os-version min="13.0"/>
+    </allowed-os-versions>
+    <choices-outline>
+        <line choice="driver"/>
+        <line choice="helper"/>
+    </choices-outline>
+    <choice id="driver" title="Virtual audio device" description="Adds the iPhone Speaker &amp; Mic device to Core Audio (driver)." start_selected="true">
+        <pkg-ref id="com.hasslefree.iphoneaudio.driver.pkg"/>
+    </choice>
+    <choice id="helper" title="Mac bridge app" description="MacAudioBridge.app: connects the iPhone to the virtual device." start_selected="true">
+        <pkg-ref id="com.hasslefree.iphoneaudio.helper.pkg"/>
+    </choice>
+    <pkg-ref id="com.hasslefree.iphoneaudio.driver.pkg" version="@VERSION@" onConclusion="none">#driver.pkg</pkg-ref>
+    <pkg-ref id="com.hasslefree.iphoneaudio.helper.pkg" version="@VERSION@" onConclusion="none">#helper.pkg</pkg-ref>
+</installer-gui-script>

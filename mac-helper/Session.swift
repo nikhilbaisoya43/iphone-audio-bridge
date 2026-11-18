@@ -1,0 +1,186 @@
+import Foundation
+
+/// One active bridge session over a Transport.
+/// start/stop/sendVolume are called from the main queue. Timer, codecs, jitter buffer and seq live on `q`.
+final class Session {
+    let transport: Transport
+    var onEnd: ((Session, String) -> Void)?          // main queue; fired once when the remote ends or times out
+    var onRTT: ((Session, Int) -> Void)?             // main queue
+    var onRemoteName: ((Session, String) -> Void)?   // main queue
+
+    private let deviceIO: DeviceIO
+    private let q = DispatchQueue(label: "session.tick", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+    private var stopped = false                      // guarded by q
+    private var ended = false                        // guarded by q
+    private var encoder: OpusEncoder?
+    private var decoder: OpusDecoder?
+    private let jitter = JitterBuffer(targetDepth: 3, maxDepth: 10)
+    private var seq: UInt16 = 0
+    private var lastRx: UInt32 = 0
+    private var lastPing: UInt32 = 0
+    private var pingTs: UInt32?
+    private let scratch = UnsafeMutablePointer<Float>.allocate(capacity: IAB.frameSamples * IAB.speakerChannels)
+    private let silence = [Float](repeating: 0, count: IAB.frameSamples)
+
+    init(transport: Transport, deviceIO: DeviceIO) {
+        self.transport = transport
+        self.deviceIO = deviceIO
+    }
+
+    deinit {
+        scratch.deallocate()
+    }
+
+    /// Sets up codecs and the tick timer, then brings up the driver (conn=1 + IOProc) and sends hello.
+    func start() -> Bool {
+        let enc = OpusEncoder(channels: IAB.speakerChannels)   // nil -> PCM16 fallback
+        let dec = OpusDecoder(channels: IAB.micChannels)       // nil -> incoming Opus packets are dropped
+        deviceIO.speakerRing.clear()
+        deviceIO.micRing.clear()
+        q.sync {
+            encoder = enc
+            decoder = dec
+            lastRx = iabNowMs()
+            lastPing = 0
+            pingTs = nil
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: q)
+            t.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .microseconds(200))
+            t.setEventHandler { [weak self] in self?.tick() }
+            timer = t
+            t.resume()
+        }
+        let ok = deviceIO.setConn(true) && deviceIO.startIO()
+        guard ok else {
+            deviceIO.stopIO()
+            deviceIO.setConn(false)
+            q.sync {
+                timer?.cancel()
+                timer = nil
+                stopped = true
+            }
+            return false
+        }
+        transport.send(.hello(name: Host.current().localizedName ?? "Mac"))
+        return true
+    }
+
+    /// Idempotent. `sendBye` tells the remote before the transport closes.
+    func stop(sendBye: Bool) {
+        let first: Bool = q.sync { () -> Bool in
+            if stopped { return false }
+            stopped = true
+            timer?.cancel()
+            timer = nil
+            if sendBye { transport.send(.bye) }
+            jitter.reset()
+            encoder = nil
+            decoder = nil
+            return true
+        }
+        guard first else { return }
+        deviceIO.stopIO()
+        deviceIO.setConn(false)
+        deviceIO.speakerRing.clear()
+        deviceIO.micRing.clear()
+        transport.close()
+    }
+
+    func sendVolume(_ v: Float) {
+        q.async { [self] in
+            if !self.stopped { self.transport.send(.volume(v)) }
+        }
+    }
+
+    /// Called from any thread with a packet received on the transport.
+    func receive(_ p: Packet) {
+        q.async { [self] in self.process(p) }
+    }
+
+    // MARK: - Private (q)
+
+    private func process(_ p: Packet) {
+        guard !stopped else { return }
+        lastRx = iabNowMs()
+        switch p.type {
+        case .audio:
+            let frame: [Float]?
+            if p.flags & PacketFlags.pcm16 != 0 {
+                let f = PCM16.decode(p.payload)
+                frame = f.count == IAB.frameSamples * IAB.micChannels ? f : nil
+            } else {
+                frame = decoder?.decode(p.payload)
+            }
+            if let f = frame { jitter.insert(seq: p.seq, samples: f) }
+        case .ping:
+            transport.send(.pong(ts: p.ts))
+        case .pong:
+            if let t = pingTs, t == p.ts {
+                pingTs = nil
+                let rtt = Int(iabNowMs() &- t)
+                onMain { s in s.onRTT?(s, rtt) }
+            }
+        case .hello:
+            if let name = p.helloName {
+                onMain { s in s.onRemoteName?(s, name) }
+            }
+        case .bye:
+            report("bye")
+        case .volume:
+            break   // phone never sends volume to the Mac
+        }
+    }
+
+    private func tick() {
+        guard !stopped else { return }
+        let frame = IAB.frameSamples
+
+        // Uplink: Mac system audio (stereo) -> Opus -> phone.
+        let n = frame * IAB.speakerChannels
+        while deviceIO.speakerRing.available >= n {
+            deviceIO.speakerRing.read(into: scratch, count: n)
+            if let enc = encoder, let data = enc.encode(scratch) {
+                transport.send(.audio(seq: seq, ts: iabNowMs(), payload: data))
+            } else {
+                transport.send(.audio(seq: seq, ts: iabNowMs(), payload: PCM16.encode(scratch, count: n),
+                                      flags: PacketFlags.pcm16))
+            }
+            seq &+= 1
+        }
+
+        // Downlink: jitter buffer -> micRing, keeping ~60 ms queued.
+        pump: while deviceIO.micRing.available < frame * 3 {
+            switch jitter.pop() {
+            case .frame(let f):
+                f.withUnsafeBufferPointer { _ = deviceIO.micRing.write($0.baseAddress!, count: f.count) }
+            case .missing:
+                silence.withUnsafeBufferPointer { _ = deviceIO.micRing.write($0.baseAddress!, count: frame) }
+            case .empty:
+                break pump
+            }
+        }
+
+        // Keepalive: ping every 1 s; no traffic for 5 s ends the session.
+        let now = iabNowMs()
+        if now &- lastPing >= 1000 {
+            lastPing = now
+            pingTs = now
+            transport.send(.ping(ts: now))
+        }
+        if now &- lastRx > 5000 {
+            report("timeout")
+        }
+    }
+
+    private func report(_ reason: String) {
+        guard !ended else { return }
+        ended = true
+        onMain { s in s.onEnd?(s, reason) }
+    }
+
+    private func onMain(_ body: @escaping (Session) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            if let s = self { body(s) }
+        }
+    }
+}

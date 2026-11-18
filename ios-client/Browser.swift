@@ -1,0 +1,44 @@
+// Finds Macs advertising IAB.serviceType over Bonjour (Wi-Fi path).
+import Combine
+import Foundation
+import Network
+
+struct MacEndpoint: Identifiable, Equatable {
+    let name: String
+    let endpoint: NWEndpoint
+
+    var id: String { name }
+
+    static func == (a: MacEndpoint, b: MacEndpoint) -> Bool { a.name == b.name }
+}
+
+final class Browser: ObservableObject {
+    @Published private(set) var macs: [MacEndpoint] = []
+    @Published private(set) var failure: String?
+
+    private var browser: NWBrowser?
+
+    /// Starts browsing; results are delivered on the main queue.
+    func start() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjour(type: IAB.serviceType, domain: nil), using: .udp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            var seen = Set<String>()
+            var list: [MacEndpoint] = []
+            for r in results {
+                guard case let .service(name, _, _, _) = r.endpoint, !seen.contains(name) else { continue }
+                seen.insert(name)
+                list.append(MacEndpoint(name: name, endpoint: r.endpoint))
+            }
+            list.sort { $0.name < $1.name }
+            self?.macs = list
+        }
+        b.stateUpdateHandler = { [weak self] state in
+            if case let .failed(error) = state {
+                self?.failure = "Bonjour browse failed: \(error)"
+            }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+}

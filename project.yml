@@ -1,0 +1,51 @@
+# XcodeGen spec. Generate the Xcode project with: xcodegen generate
+# The driver is NOT in here; it is built with CMake (see README.md).
+name: iPhoneAudioBridge
+
+options:
+  deploymentTarget:
+    macOS: "13.0"
+    iOS: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    # Your Apple Developer Team ID (10 characters). Leave empty to sign
+    # with a free Apple ID in Xcode. See README.md, "Signing".
+    DEVELOPMENT_TEAM: ""
+    GENERATE_INFOPLIST_FILE: NO
+
+targets:
+  MacAudioBridge:
+    type: application
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: shared
+        includes: ["*.swift"]
+      - path: mac-helper
+        includes: ["*.swift"]
+    settings:
+      base:
+        PRODUCT_NAME: MacAudioBridge
+        PRODUCT_BUNDLE_IDENTIFIER: com.hasslefree.iphoneaudio.helper
+        INFOPLIST_FILE: mac-helper/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: mac-helper/MacAudioBridge.entitlements
+
+  iPhoneAudioClient:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: shared
+        includes: ["*.swift"]
+      - path: ios-client
+        includes: ["*.swift"]
+    settings:
+      base:
+        PRODUCT_NAME: iPhoneAudioClient
+        PRODUCT_BUNDLE_IDENTIFIER: com.hasslefree.iphoneaudio.client
+        INFOPLIST_FILE: ios-client/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"

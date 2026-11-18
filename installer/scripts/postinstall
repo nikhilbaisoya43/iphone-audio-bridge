@@ -1,0 +1,23 @@
+#!/bin/sh
+# Runs after each component pkg (driver, then helper app). Safe to run twice.
+DRIVER="/Library/Audio/Plug-Ins/HAL/iPhoneAudio.driver"
+APP="/Applications/MacAudioBridge.app"
+
+# Driver must be root-owned and readable by coreaudiod.
+if [ -d "$DRIVER" ]; then
+    chown -R root:wheel "$DRIVER"
+    chmod -R 755 "$DRIVER"
+fi
+
+# Make coreaudiod load the new driver now (no reboot needed).
+launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod || true
+
+# Start the menu bar helper for the logged-in user (not root / loginwindow).
+if [ -d "$APP" ]; then
+    user=$(stat -f%Su /dev/console 2>/dev/null)
+    if [ -n "$user" ] && [ "$user" != "root" ] && [ "$user" != "loginwindow" ]; then
+        launchctl asuser "$(id -u "$user")" sudo -u "$user" open -a "$APP" || true
+    fi
+fi
+
+exit 0
