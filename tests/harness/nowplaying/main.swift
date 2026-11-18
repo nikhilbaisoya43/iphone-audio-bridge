@@ -254,5 +254,26 @@ do {
     check(back?.mediaCommandValue == .seek(99.5), "phone -> Mac mediaCommand seek arrives intact")
 }
 
+// MARK: (E) Mac audio source: which Core Audio process is the audio the phone hears
+
+do {
+    typealias C = AudioProcessPick.Candidate
+    let pub = "com.hasslefree.iphoneaudio.public"
+    let music = C(pid: 10, bundleID: "com.apple.Music", runningOutput: true, deviceUIDs: ["BuiltInSpeakers"])
+    let webkit = C(pid: 11, bundleID: "com.apple.WebKit.WebContent", runningOutput: true, deviceUIDs: ["BuiltInSpeakers", pub])
+    let idleSafari = C(pid: 12, bundleID: "com.apple.Safari", runningOutput: false, deviceUIDs: [pub])
+    let chrome = C(pid: 13, bundleID: "com.google.Chrome.helper", runningOutput: true, deviceUIDs: [pub])
+    check(AudioProcessPick.ordered([music, webkit, idleSafari, chrome], publicUID: pub) == [webkit, chrome, music],
+          "processes writing to the public device come first; idle processes are dropped")
+    check(AudioProcessPick.ordered([], publicUID: pub).isEmpty, "no processes gives no candidates")
+    check(AudioProcessPick.ordered([idleSafari], publicUID: pub).isEmpty, "an idle process is never a candidate")
+    check(AudioProcessPick.ordered([music], publicUID: pub) == [music],
+          "no public-device process: running processes stay as the fallback, in their order")
+    check(AudioProcessPick.ordered([chrome, webkit], publicUID: pub) == [chrome, webkit],
+          "public-device processes keep their given order among themselves")
+    check(AudioProcessPick.ordered([music, webkit], publicUID: "other.device").first == music,
+          "the public UID is a parameter: another UID puts the public-device process behind")
+}
+
 print("HARNESS RESULT: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED") (\(passes) passed)")
 exit(failures == 0 ? 0 : 1)

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreAudio
 import Foundation
 import ImageIO
 
@@ -11,6 +12,8 @@ import ImageIO
 ///   - AppleScript of Music and Spotify. Every script sits inside `if application "X" is running`, so nothing
 ///     is ever launched;
 ///   - media-key events for everything else (needs Accessibility).
+/// For "Playing on Mac" (generic audio) the title and icon come from the app behind the audio: Core Audio process
+/// objects (macOS 14.4+), then NSWorkspace. Without them the Audio Bridge icon is used.
 /// The private now-playing framework is not used (macOS 15.4+ blocks it for third-party apps).
 ///
 /// Active only while a session with the capability exists. Main queue, except AppleScript (own serial queue).
@@ -40,6 +43,20 @@ final class NowPlaying {
         let jpeg: Data
     }
 
+    /// What the phone shows for Mac audio: the app behind it, or the plain fallback.
+    private struct Generic {
+        let key: String          // app bundle path, "" for the fallback
+        let title: String
+        let artist: String
+        let album: String
+        let cover: Cover?
+
+        static let fallback = Generic(key: "", title: "Playing on Mac", artist: "", album: "", cover: nil)
+    }
+
+    /// Same value as DeviceIO.publicUID and the driver's kPublicDeviceUID.
+    private static let publicUID = "com.hasslefree.iphoneaudio.public"
+
     private(set) var isActive = false
     /// Main queue. Writes one inner packet into the session's secure transport.
     private var send: ((Packet) -> Void)?
@@ -50,6 +67,8 @@ final class NowPlaying {
     private var coverKey: String?      // track whose cover was requested (or fetched)
     private var cover: Cover?
     private var coverSent: UInt32 = 0
+    private var generic: Generic?                       // set while Mac audio flows to the phone
+    private var processListBlock: AudioObjectPropertyListenerBlock?
     private var heartbeat: DispatchSourceTimer?
     private let scripts = DispatchQueue(label: "nowplaying.applescript")
 
@@ -61,6 +80,7 @@ final class NowPlaying {
         isActive = true
         self.send = send
         self.sendingAudio = sendingAudio
+        generic = nil
         players = [:]
         sentKey = nil
         coverKey = nil
@@ -76,6 +96,7 @@ final class NowPlaying {
                 self?.spotifyNotification(n.userInfo)
             },
         ]
+        if sendingAudio { enterGeneric() }
         queryRunningPlayers()
         refresh(force: true)
     }
@@ -89,6 +110,7 @@ final class NowPlaying {
         observers = []
         heartbeat?.cancel()
         heartbeat = nil
+        leaveGeneric()
         players = [:]
         sentKey = nil
         coverKey = nil
@@ -100,6 +122,7 @@ final class NowPlaying {
     func setSendingAudio(_ on: Bool) {
         guard isActive, sendingAudio != on else { return }
         sendingAudio = on
+        if on { enterGeneric() } else { leaveGeneric() }
         refresh()
     }
 
@@ -170,8 +193,9 @@ final class NowPlaying {
         let playing = players.values.filter { $0.state == .playing }.max { $0.at < $1.at }
         if let p = playing { return (info(for: p, now: now), p) }
         if sendingAudio {
-            return (NowPlayingInfo(state: .playing, source: .generic, duration: 0, elapsed: 0, artworkID: 0,
-                                   title: "Playing on Mac", artist: "", album: ""), nil)
+            let g = generic ?? Generic.fallback
+            return (NowPlayingInfo(state: .playing, source: .generic, duration: 0, elapsed: 0,
+                                   artworkID: g.cover?.id ?? 0, title: g.title, artist: g.artist, album: g.album), nil)
         }
         if let p = players.values.filter({ $0.state == .paused }).max(by: { $0.at < $1.at }) {
             return (info(for: p, now: now), p)
@@ -197,17 +221,25 @@ final class NowPlaying {
             coverKey = p.key
             cover = nil
             fetchCover(for: p)
+        } else if player == nil {
+            coverKey = nil     // a track played again later gets its cover fetched again
         }
         let key = "\(info.state.rawValue)|\(info.source.rawValue)|\(info.title)|\(info.artist)|\(info.album)|\(info.duration)|\(info.artworkID)"
         if force || key != sentKey {
             sentKey = key
             emit(.nowPlaying(info))
-            if let c = cover, c.id == info.artworkID, coverSent != c.id {
+            if let c = coverFor(info), coverSent != c.id {
                 coverSent = c.id
                 sendCover(c)
             }
         }
         syncHeartbeat(info.state)
+    }
+
+    /// The cover that `info` refers to: the app icon for generic audio, otherwise the current track's cover.
+    private func coverFor(_ info: NowPlayingInfo) -> Cover? {
+        let c = info.source == .generic ? generic?.cover : cover
+        return c?.id == info.artworkID ? c : nil
     }
 
     private func syncHeartbeat(_ state: NowPlayingState) {
@@ -262,6 +294,110 @@ final class NowPlaying {
         refresh()
     }
 
+    // MARK: - Mac audio source ("Playing on Mac")
+
+    /// Mac audio started flowing: find the app behind it, and listen for process-list changes while it flows.
+    private func enterGeneric() {
+        loadGeneric()
+        installProcessListListener()
+    }
+
+    private func leaveGeneric() {
+        removeProcessListListener()
+        generic = nil
+    }
+
+    /// Core Audio reads and one icon render. Runs on a change of the Mac audio episode only, never on a timer.
+    /// The icon is rendered again only when the app changes.
+    private func loadGeneric() {
+        let owner = "Playing on \(Host.current().localizedName ?? "Mac")"
+        if #available(macOS 14.4, *) {
+            let me = getpid()
+            let ordered = AudioProcessPick.ordered(AudioProcesses.candidates().filter { $0.pid != me },
+                                                   publicUID: NowPlaying.publicUID)
+            for c in ordered {
+                guard let url = NowPlaying.appURL(for: c) else { continue }
+                if generic?.key == url.path { return }
+                generic = Generic(key: url.path, title: NowPlaying.displayName(url), artist: owner, album: owner,
+                                  cover: makeCover(key: url.path, NowPlaying.iconJPEG(url)))
+                return
+            }
+        }
+        // Older macOS, or no app found: the plain title with the Audio Bridge icon.
+        if generic?.key == "" { return }
+        generic = Generic(key: "", title: "Playing on Mac", artist: "", album: "",
+                          cover: makeCover(key: "", NowPlaying.iconJPEG(Bundle.main.bundleURL)))
+    }
+
+    private func makeCover(key: String, _ jpeg: Data?) -> Cover? {
+        jpeg.map { Cover(key: key, id: Artwork.id(for: $0), jpeg: $0) }
+    }
+
+    private func processListChanged() {
+        guard isActive, sendingAudio else { return }
+        loadGeneric()
+        refresh()
+    }
+
+    private func installProcessListListener() {
+        guard #available(macOS 14.4, *), processListBlock == nil else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.processListChanged() }
+        processListBlock = block
+        HAL.listen(AudioObjectID(kAudioObjectSystemObject), HAL.address(kAudioHardwarePropertyProcessObjectList), block)
+    }
+
+    private func removeProcessListListener() {
+        guard #available(macOS 14.4, *), let block = processListBlock else { return }
+        processListBlock = nil
+        HAL.unlisten(AudioObjectID(kAudioObjectSystemObject), HAL.address(kAudioHardwarePropertyProcessObjectList), block)
+    }
+
+    /// The app behind a Core Audio process: its bundle ID first. Browser and media helper processes have no app of
+    /// their own, so their parent processes are checked too.
+    private static func appURL(for c: AudioProcessPick.Candidate) -> URL? {
+        if let bid = c.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+            return url
+        }
+        var pid = c.pid
+        for _ in 0..<8 {
+            if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL { return url }
+            guard let parent = parentPID(of: pid), parent > 1, parent != pid else { return nil }
+            pid = parent
+        }
+        return nil
+    }
+
+    private static func parentPID(of pid: pid_t) -> pid_t? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
+              size == MemoryLayout<kinfo_proc>.stride else { return nil }
+        return info.kp_eproc.e_ppid
+    }
+
+    private static func displayName(_ url: URL) -> String {
+        let name = FileManager.default.displayName(atPath: url.path)
+        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+    }
+
+    /// The app icon as a 300 x 300 JPEG (quality 0.7), like the Music and Spotify covers.
+    static func iconJPEG(_ appURL: URL) -> Data? {
+        let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+        let side: CGFloat = 300
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 300,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        let saved = NSGraphicsContext.current
+        NSGraphicsContext.current = ctx
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: side, height: side).fill()
+        icon.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+        NSGraphicsContext.current = saved
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.7])
+    }
+
     /// Resized to at most 300 x 300 and JPEG at quality 0.7, as the protocol specifies.
     static func jpeg(from data: Data) -> Data? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -299,7 +435,7 @@ final class NowPlaying {
         guard isActive else { return }
         switch cmd {
         case .requestArtwork(let id):
-            if let c = cover, c.id == id {
+            if let c = [cover, generic?.cover].compactMap({ $0 }).first(where: { $0.id == id }) {
                 coverSent = c.id
                 sendCover(c)
             }
@@ -423,5 +559,59 @@ final class NowPlaying {
 
     private func text(_ v: Any?) -> String {
         (v as? String) ?? ""
+    }
+}
+
+/// Which client process makes the Mac audio that reaches the phone. Pure logic (the harness tests it).
+/// AudioProcesses below reads the Core Audio objects.
+enum AudioProcessPick {
+    struct Candidate: Equatable {
+        let pid: Int32
+        let bundleID: String?
+        let runningOutput: Bool
+        let deviceUIDs: [String]     // output devices the process uses
+    }
+
+    /// Running output processes only. Those writing to the public device come first (that is the audio the phone
+    /// hears); the others follow in their given order as the fallback.
+    static func ordered(_ all: [Candidate], publicUID: String) -> [Candidate] {
+        let running = all.filter { $0.runningOutput }
+        return running.filter { $0.deviceUIDs.contains(publicUID) }
+            + running.filter { !$0.deviceUIDs.contains(publicUID) }
+    }
+}
+
+/// Core Audio process objects (macOS 14.4+, official API): the client processes, their bundle IDs and devices.
+@available(macOS 14.4, *)
+enum AudioProcesses {
+    static func candidates() -> [AudioProcessPick.Candidate] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        return objectIDs(system, HAL.address(kAudioHardwarePropertyProcessObjectList)).compactMap {
+            (obj: AudioObjectID) -> AudioProcessPick.Candidate? in
+            guard let pid: Int32 = HAL.value(obj, HAL.address(kAudioProcessPropertyPID), initial: Int32(0)) else {
+                return nil
+            }
+            let running: UInt32? = HAL.value(obj, HAL.address(kAudioProcessPropertyIsRunningOutput), initial: UInt32(0))
+            let bundle: CFString? = HAL.retained(obj, HAL.address(kAudioProcessPropertyBundleID)).value
+            let devices = objectIDs(obj, HAL.address(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput))
+            return AudioProcessPick.Candidate(pid: pid, bundleID: bundle as String?,
+                                              runningOutput: (running ?? 0) != 0,
+                                              deviceUIDs: devices.compactMap(deviceUID))
+        }
+    }
+
+    private static func deviceUID(_ dev: AudioObjectID) -> String? {
+        let uid: CFString? = HAL.retained(dev, HAL.address(kAudioDevicePropertyDeviceUID)).value
+        return uid as String?
+    }
+
+    private static func objectIDs(_ obj: AudioObjectID, _ address: AudioObjectPropertyAddress) -> [AudioObjectID] {
+        var a = address
+        var size: UInt32 = 0
+        let stride = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyDataSize(obj, &a, 0, nil, &size) == noErr, size >= stride else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size / stride))
+        guard AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids
     }
 }

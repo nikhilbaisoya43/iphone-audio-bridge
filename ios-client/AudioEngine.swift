@@ -1,7 +1,8 @@
 // AVAudioSession + AVAudioEngine: Mac audio plays out of the phone (source node).
-// The phone mic is captured only while the Mac needs it (setMicEnabled): then the session is
-// .playAndRecord with an input tap. Otherwise the session is .playback and engine.inputNode is never
-// touched, so iOS shows no recording indicator.
+// Both configurations use the .playAndRecord category, and neither allows AirPlay: AirPlay routes stay out of the
+// lock-screen route list, so the Mac cannot be picked there and audio does not loop back to it.
+// The phone mic is captured only while the Mac needs it (setMicEnabled): then the session has an input tap.
+// Otherwise engine.inputNode is never touched, so iOS shows no recording indicator.
 // All methods must be called on the main thread. The render block and mic tap touch only rings and raw pointers.
 import AVFoundation
 import Combine
@@ -58,6 +59,8 @@ final class AudioEngine: ObservableObject {
     @Published private(set) var micOn = false
     /// The Mac wants the mic but iOS will not start recording yet (app not active, interruption, or start failed).
     @Published private(set) var micPending = false
+    /// Audio is routed to an AirPlay device. Output is muted (the Mac would hear its own audio back), and the UI says why.
+    @Published private(set) var airPlayRoute = false
 
     /// Main thread. Restarts the mic configuration if it is running.
     func setCallMode(_ on: Bool) {
@@ -67,10 +70,19 @@ final class AudioEngine: ObservableObject {
         if wantRunning && micOn { startWithRetry(attempt: 0) }
     }
 
-    /// Playback gain 0...1. Stored behind a raw pointer so the render block reads it without ARC or locks.
+    /// Playback gain 0...1 as the user or the Mac set it. The render block reads the effective gain from a raw
+    /// pointer (no ARC or locks): 0 while the route is AirPlay, otherwise the requested gain.
     var gain: Float {
-        get { gainStore.pointee }
-        set { gainStore.pointee = min(max(newValue, 0), 1) }
+        get { requestedGain }
+        set {
+            requestedGain = min(max(newValue, 0), 1)
+            applyGain()
+        }
+    }
+    private var requestedGain: Float = 1
+
+    private func applyGain() {
+        gainStore.pointee = airPlayRoute ? 0 : requestedGain
     }
 
     private static let maxFrames = 4096
@@ -314,18 +326,25 @@ final class AudioEngine: ObservableObject {
         retryWork?.cancel()
         discardEngine()
         try? avSession.setActive(false, options: [.notifyOthersOnDeactivation])
+        if airPlayRoute {
+            airPlayRoute = false
+            applyGain()
+        }
     }
 
     // MARK: - Build
 
-    /// mic = true: .playAndRecord with the input tap. mic = false: .playback, inputNode untouched.
+    /// mic = true: .playAndRecord with the input tap. mic = false: the same category without a mic (playback-only),
+    /// inputNode untouched. Playback-only adds .defaultToSpeaker so a phone without earphones uses the loudspeaker,
+    /// not the quiet receiver.
     private func build(mic: Bool) throws {
         discardEngine()     // stops the old graph first (removes its tap if it had one)
         if mic {
             try avSession.setCategory(.playAndRecord, mode: callMode ? .voiceChat : .default,
                                       options: [.allowBluetoothA2DP])
         } else {
-            try avSession.setCategory(.playback, mode: .default, options: [])
+            try avSession.setCategory(.playAndRecord, mode: .default,
+                                      options: [.allowBluetoothA2DP, .defaultToSpeaker])
         }
         try avSession.setPreferredSampleRate(IAB.sampleRate)
         // 20 ms IO buffer when voice processing is off (fewer wakeups); keep 10 ms with voice processing.
@@ -342,7 +361,7 @@ final class AudioEngine: ObservableObject {
         if mic { try buildMic(on: eng) }
         try eng.start()
         engineHasMic = mic
-        updateWiredState()
+        updateRouteState()
     }
 
     private func buildPlayback(on eng: AVAudioEngine) throws {
@@ -469,15 +488,22 @@ final class AudioEngine: ObservableObject {
             // The tap survives a restart of the same engine. micOn was cleared when an interruption began.
             micOn = engineHasMic
             if micOn { setPending(false) }
-            updateWiredState()
+            updateRouteState()
             return
         } catch {
             startWithRetry(attempt: 0)
         }
     }
 
-    private func updateWiredState() {
-        hasWiredOutput = avSession.currentRoute.outputs.contains { [.headphones, .usbAudio, .lineOut].contains($0.portType) }
+    /// Output route checks, on every route change and after each start: wired earphones, and the AirPlay safety net.
+    private func updateRouteState() {
+        let outputs = avSession.currentRoute.outputs
+        hasWiredOutput = outputs.contains { [.headphones, .usbAudio, .lineOut].contains($0.portType) }
+        let airPlay = outputs.contains { $0.portType == .airPlay }
+        if airPlay != airPlayRoute {
+            airPlayRoute = airPlay
+            applyGain()
+        }
     }
 
     // MARK: - System notifications (delivered on the main queue)
@@ -490,7 +516,7 @@ final class AudioEngine: ObservableObject {
         })
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
                                         object: nil, queue: .main) { [weak self] note in
-            self?.updateWiredState()
+            self?.updateRouteState()
             self?.scheduleRecover()
             self?.routeChanged(note)
         })

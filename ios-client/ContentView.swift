@@ -31,6 +31,9 @@ struct ContentView: View {
                     if !audio.hasWiredOutput {
                         Label("Plug in wired earphones", systemImage: "headphones")
                     }
+                    if audio.airPlayRoute {
+                        Text("Audio is going to an AirPlay device — pick iPhone in the audio menu").foregroundColor(.red)
+                    }
                     if audio.micOn {
                         Text("🎙 Mic in use by Mac").foregroundColor(.red)
                     }
@@ -73,36 +76,14 @@ struct ContentView: View {
                         }
                     }
                     ForEach(browser.macs) { mac in
-                        Button {
-                            onConnect(mac)
-                        } label: {
-                            HStack {
-                                Text(mac.name)
-                                Spacer()
-                                if pairedPeer(named: mac.name) != nil {
-                                    Text("Paired").foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        .swipeActions {
-                            if let p = pairedPeer(named: mac.name) {
-                                Button("Forget this Mac", role: .destructive) { onForget(p) }
-                            }
-                        }
+                        macRow(name: mac.name, endpoint: mac)
+                    }
+                    // Paired Macs that Wi-Fi does not show right now: dimmed, Forget still works.
+                    ForEach(offlinePairedMacs, id: \.id) { p in
+                        macRow(name: p.name, endpoint: nil)
                     }
                     if !browser.macs.isEmpty, let f = browser.failure {
                         Text(f).foregroundColor(.red)
-                    }
-                }
-
-                if !pairingUI.pairedMacs.isEmpty {
-                    Section("Paired Macs") {
-                        ForEach(pairingUI.pairedMacs, id: \.id) { p in
-                            Text(p.name)
-                                .swipeActions {
-                                    Button("Forget this Mac", role: .destructive) { onForget(p) }
-                                }
-                        }
                     }
                 }
 
@@ -112,6 +93,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Mac Audio")
+            .keepFirstRowBelowNavigationBar()
             .sheet(isPresented: Binding(
                 get: { pairingUI.code != nil },
                 set: { if !$0 { pairingUI.code = nil } })
@@ -128,6 +110,54 @@ struct ContentView: View {
         pairingUI.pairedMacs.first { $0.name == name }
     }
 
+    /// Paired Macs that the Wi-Fi browser does not show right now.
+    private var offlinePairedMacs: [PairedPeer] {
+        pairingUI.pairedMacs.filter { p in !browser.macs.contains { $0.name == p.name } }
+    }
+
+    /// One Mac row. The Mac the phone is connected to shows a checkmark and is not tappable. Other Macs on Wi-Fi
+    /// connect on tap. A paired Mac that Wi-Fi does not show is dimmed. Swipe to forget works on every row.
+    private func macRow(name: String, endpoint: MacEndpoint?) -> some View {
+        let connected = session.phase != .idle && session.macName == name
+        return Group {
+            if connected {
+                HStack {
+                    Text(name)
+                    Spacer()
+                    if session.phase == .streaming {
+                        Label("Connected", systemImage: "checkmark").foregroundColor(.secondary)
+                    } else {
+                        Text("Connecting...").foregroundColor(.secondary)
+                    }
+                }
+            } else if let endpoint {
+                Button {
+                    onConnect(endpoint)
+                } label: {
+                    HStack {
+                        Text(name)
+                        Spacer()
+                        if pairedPeer(named: name) != nil {
+                            Text("Paired").foregroundColor(.secondary)
+                        }
+                    }
+                }
+            } else {
+                HStack {
+                    Text(name)
+                    Spacer()
+                    Text("Not on Wi-Fi")
+                }
+                .foregroundColor(.secondary)
+            }
+        }
+        .swipeActions {
+            if let p = pairedPeer(named: name) {
+                Button("Forget this Mac", role: .destructive) { onForget(p) }
+            }
+        }
+    }
+
     private var statusText: String {
         switch session.phase {
         case .idle:
@@ -136,6 +166,19 @@ struct ContentView: View {
             return "Connecting via \(session.kind ?? "?")..."
         case .streaming:
             return "Connected to \(session.macName ?? "Mac") via \(session.kind ?? "?")"
+        }
+    }
+}
+
+extension View {
+    /// Adds top space inside the list's scroll content so the first row starts below the navigation bar
+    /// (iOS 17+ API; the project's minimum is iOS 16, where the default inset applies).
+    @ViewBuilder
+    func keepFirstRowBelowNavigationBar() -> some View {
+        if #available(iOS 17, *) {
+            self.contentMargins(.top, 8, for: .scrollContent)
+        } else {
+            self
         }
     }
 }
