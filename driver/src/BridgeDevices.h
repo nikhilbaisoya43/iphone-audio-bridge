@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -48,10 +49,28 @@ struct BridgeRings
     std::atomic<std::uint64_t> lastPublicInputTicks{0};
 
     // Set by the first 'pcmo' read or 'pcmi' write (AudioProperty.cpp). While true, the
-    // internal device's IO handlers neither consume ring A nor produce into ring B, so the
-    // property path is the sole consumer of A and sole producer of B. Cleared by 'conn' = 0.
+    // internal device refuses IO (GatedInternalDevice::WillDoIOOperationImpl) and its handlers
+    // neither consume ring A nor produce into ring B, so the property path is the sole
+    // consumer of A and sole producer of B. Cleared by 'conn' = 0.
     std::atomic<bool> propertyTransport{false};
+
+    // Number of internal-device DoIO calls currently running. Maintained by
+    // GatedInternalDevice::DoIOOperation (RT thread, seq_cst so it orders against
+    // propertyTransport); EnterPropertyTransport() waits for it to reach zero.
+    std::atomic<std::uint32_t> internalIOInFlight{0};
 };
+
+// Turns the property transport on. Control-thread only (may wait briefly, never RT).
+// After this returns, the internal device does no ring access, except for at most one IO
+// call that was already past its gate when the flag was raised and was not finished yet
+// after the bounded wait (see BridgeDevices.cpp).
+void EnterPropertyTransport(BridgeRings& rings);
+
+// Latency guard on ring B (public input). When more than kRingBTrimTriggerSamples are
+// buffered before a public input read, the oldest samples are dropped so that only the
+// newest kRingBTrimKeepSamples (~60 ms) remain. Consumer-side only.
+constexpr std::size_t kRingBTrimTriggerSamples = 9600; // 200 ms, mono
+constexpr std::size_t kRingBTrimKeepSamples = 2880;    // 60 ms, mono
 
 // Per-device handler. Reads are cached per IO cycle (keyed by requested timestamp) so that
 // several clients reading the same device in one cycle all see the same samples.
@@ -96,6 +115,36 @@ private:
     Float64 cacheTimestamp_ = 0;
     UInt32 cacheBytes_ = 0;
     std::array<float, kCacheSamples> cache_{};
+};
+
+// Internal device. Identical to aspl::Device except that it refuses all IO operations while
+// BridgeRings::propertyTransport is set, so HAL never runs its ring handlers then. The
+// refusal is the libASPL WillDoIOOperationImpl hook; DoIOOperation is wrapped only to count
+// in-flight calls for EnterPropertyTransport().
+class GatedInternalDevice : public aspl::Device
+{
+public:
+    GatedInternalDevice(std::shared_ptr<const aspl::Context> context,
+        const aspl::DeviceParameters& params,
+        std::shared_ptr<BridgeRings> rings);
+
+    OSStatus DoIOOperation(AudioObjectID objectID,
+        AudioObjectID streamID,
+        UInt32 clientID,
+        UInt32 operationID,
+        UInt32 ioBufferFrameSize,
+        const AudioServerPlugInIOCycleInfo* ioCycleInfo,
+        void* ioMainBuffer,
+        void* ioSecondaryBuffer) override;
+
+protected:
+    OSStatus WillDoIOOperationImpl(UInt32 clientID,
+        UInt32 operationID,
+        Boolean* outWillDo,
+        Boolean* outWillDoInPlace) override;
+
+private:
+    std::shared_ptr<BridgeRings> rings_;
 };
 
 // Owns the device objects and the rings; the public device is NOT added to the plugin here.

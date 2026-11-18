@@ -4,8 +4,8 @@
 //                       (public device output, 2 ch), up to kPcmoMaxFrames frames per read.
 //   'pcmi' (write-only) CFData of mono Float32 LE appended to ring B (public device input).
 //                       Overflow is dropped, never blocked on.
-// The first successful 'pcmo' read or 'pcmi' write sets BridgeRings::propertyTransport, which
-// makes the internal IO handlers stop touching the rings (see BridgeDevices.cpp).
+// The first successful 'pcmo' read or 'pcmi' write calls EnterPropertyTransport(), which makes
+// the internal device refuse IO and its handlers stop touching the rings (see BridgeDevices.cpp).
 #pragma once
 
 #include "BridgeDevices.h"
@@ -14,6 +14,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -27,7 +28,14 @@ constexpr AudioObjectPropertySelector kPcmiSelector = 0x70636D69;
 
 constexpr std::size_t kPcmoMaxFrames = 4096;
 constexpr std::size_t kRingAChannels = 2; // ring A is stereo
+constexpr std::size_t kPcmoDrainSamples = kPcmoMaxFrames * kRingAChannels;
 constexpr std::size_t kPcmiChunkSamples = 1024; // stack staging for unaligned payloads
+
+// Latency guard on ring A (drained by 'pcmo'). Audio buffered beyond kPcmoStaleFrames
+// (500 ms, e.g. left over from before the helper started pulling) is skipped so that only the
+// newest kPcmoKeepFrames (100 ms) are returned.
+constexpr std::size_t kPcmoStaleFrames = 24000; // 500 ms at 48 kHz
+constexpr std::size_t kPcmoKeepFrames = 4800;   // 100 ms at 48 kHz
 
 // ---------------------------------------------------------------------------
 // Plain helpers (no CoreFoundation, no locks). Ring must provide the SpscFloatRing API.
@@ -35,9 +43,11 @@ constexpr std::size_t kPcmiChunkSamples = 1024; // stack staging for unaligned p
 
 // Drains up to maxFrames frames of `channels` interleaved samples into dst (which must hold
 // maxFrames * channels floats). Only whole frames are returned. Returns the sample count.
+// Skips stale audio first (see kPcmoStaleFrames).
 template <typename Ring>
 std::size_t DrainRingFrames(Ring& ring, float* dst, std::size_t maxFrames, std::size_t channels)
 {
+    ring.trimToNewest(kPcmoStaleFrames * channels, kPcmoKeepFrames * channels, channels);
     return ring.drain(dst, maxFrames * channels, channels);
 }
 
@@ -97,8 +107,12 @@ public:
 
 private:
     BridgeDevices devices_;
-    std::mutex drainMutex_; // consumer side of ring A ('pcmo')
+    std::mutex drainMutex_; // consumer side of ring A ('pcmo'); also guards drainBuf_
     std::mutex pushMutex_;  // producer side of ring B ('pcmi')
+
+    // Staging for 'pcmo' drains. Preallocated (32 KB) so the getter does not put it on the
+    // stack; only touched while drainMutex_ is held.
+    std::array<float, kPcmoDrainSamples> drainBuf_{};
 };
 
 } // namespace iphoneaudio

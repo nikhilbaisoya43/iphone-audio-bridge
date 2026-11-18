@@ -1,15 +1,8 @@
 #include "AudioProperty.h"
 
-#include <array>
 #include <functional>
 
 namespace iphoneaudio {
-
-namespace {
-
-constexpr std::size_t kDrainSamples = kPcmoMaxFrames * kRingAChannels;
-
-} // namespace
 
 AudioControl::AudioControl(BridgeDevices devices)
     : devices_(std::move(devices))
@@ -33,19 +26,18 @@ void AudioControl::Register()
 
 CFPropertyListRef AudioControl::GetDrained()
 {
-    // Stack buffer: 32 KB, on a HAL non-RT thread. The CFData copy is made after the lock
-    // is released, so the allocation is never on the ring's critical section.
-    std::array<float, kDrainSamples> buf{};
-    std::size_t samples = 0;
+    // Control thread (HAL non-RT). The drain buffer is a member, so the copy into CFData must
+    // finish before drainMutex_ is released; the CFData allocation therefore happens under the lock.
+    CFDataRef data = nullptr;
     {
         std::lock_guard<std::mutex> lock(drainMutex_);
-        samples = DrainRingFrames(devices_.rings->toInternal, buf.data(), kPcmoMaxFrames, kRingAChannels);
-        devices_.rings->propertyTransport.store(true, std::memory_order_release);
+        EnterPropertyTransport(*devices_.rings);
+        const std::size_t samples = DrainRingFrames(devices_.rings->toInternal, drainBuf_.data(),
+            kPcmoMaxFrames, kRingAChannels);
+        data = CFDataCreate(kCFAllocatorDefault,
+            reinterpret_cast<const UInt8*>(drainBuf_.data()),
+            static_cast<CFIndex>(samples * sizeof(float)));
     }
-
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault,
-        reinterpret_cast<const UInt8*>(buf.data()),
-        static_cast<CFIndex>(samples * sizeof(float)));
     return data != nullptr ? data : GetEmpty();
 }
 
@@ -66,16 +58,17 @@ void AudioControl::SetInput(CFPropertyListRef value)
         return;
     }
 
+    // A payload that is not whole Float32 samples is rejected before the transport is entered.
+    if (static_cast<std::size_t>(length) % sizeof(float) != 0) {
+        return;
+    }
+
     std::size_t written = 0;
     {
         std::lock_guard<std::mutex> lock(pushMutex_);
-        // Size validation happens inside; a rejected (non-multiple-of-4) payload does not
-        // switch the transport on.
-        if (!PushRingBytes(devices_.rings->toPublic,
-                CFDataGetBytePtr(data), static_cast<std::size_t>(length), &written)) {
-            return;
-        }
-        devices_.rings->propertyTransport.store(true, std::memory_order_release);
+        EnterPropertyTransport(*devices_.rings);
+        PushRingBytes(devices_.rings->toPublic,
+            CFDataGetBytePtr(data), static_cast<std::size_t>(length), &written);
     }
 }
 

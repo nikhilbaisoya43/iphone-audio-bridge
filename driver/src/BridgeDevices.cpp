@@ -4,6 +4,7 @@
 #include <mach/mach_time.h>
 
 #include <cstring>
+#include <thread>
 
 namespace iphoneaudio {
 
@@ -73,13 +74,16 @@ void RingIOHandler::OnReadClientInput(const std::shared_ptr<aspl::Client>& /*cli
     }
 
     // Property transport: ring A is drained by 'pcmo', so the internal input is silence here.
-    if (!isPublic_ && rings_->propertyTransport.load(std::memory_order_acquire)) {
+    if (!isPublic_ && rings_->propertyTransport.load()) {
         std::memset(out, 0, bytesCount);
         cacheValid_ = false;
         return;
     }
 
     if (isPublic_) {
+        // Latency guard: 'pcmi' pushes at the helper's pace, so ring B can build up. Drop the
+        // oldest audio before it turns into delay (no-op below 200 ms).
+        rings_->toPublic.trimToNewest(kRingBTrimTriggerSamples, kRingBTrimKeepSamples, 1);
         rings_->toPublic.read(out, samples); // ring B (mono)
     } else {
         rings_->toInternal.read(out, samples); // ring A (stereo)
@@ -123,10 +127,73 @@ void RingIOHandler::OnWriteMixedOutput(const std::shared_ptr<aspl::Stream>& /*st
         rings_->toInternal.write(in, samples); // ring A (stereo)
     } else {
         // Property transport: ring B is produced by 'pcmi', so internal output is ignored.
-        if (rings_->propertyTransport.load(std::memory_order_acquire)) {
+        if (rings_->propertyTransport.load()) {
             return;
         }
         rings_->toPublic.write(in, samples); // ring B (mono)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal device gate
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Upper bound for the control-side wait for an in-flight internal DoIO (about tens of ms).
+constexpr std::size_t kTransportWaitIterations = 10000;
+
+} // namespace
+
+GatedInternalDevice::GatedInternalDevice(std::shared_ptr<const aspl::Context> context,
+    const aspl::DeviceParameters& params,
+    std::shared_ptr<BridgeRings> rings)
+    : aspl::Device(std::move(context), params)
+    , rings_(std::move(rings))
+{
+}
+
+// RT path. Refuse the operation outright while the property transport owns the rings.
+OSStatus GatedInternalDevice::WillDoIOOperationImpl(UInt32 clientID,
+    UInt32 operationID,
+    Boolean* outWillDo,
+    Boolean* outWillDoInPlace)
+{
+    if (rings_->propertyTransport.load()) {
+        *outWillDo = false;
+        *outWillDoInPlace = false;
+        return kAudioHardwareNoError;
+    }
+    return aspl::Device::WillDoIOOperationImpl(clientID, operationID, outWillDo, outWillDoInPlace);
+}
+
+// RT path. Counts DoIO calls so that EnterPropertyTransport() can wait for them.
+OSStatus GatedInternalDevice::DoIOOperation(AudioObjectID objectID,
+    AudioObjectID streamID,
+    UInt32 clientID,
+    UInt32 operationID,
+    UInt32 ioBufferFrameSize,
+    const AudioServerPlugInIOCycleInfo* ioCycleInfo,
+    void* ioMainBuffer,
+    void* ioSecondaryBuffer)
+{
+    rings_->internalIOInFlight.fetch_add(1);
+    const OSStatus status = aspl::Device::DoIOOperation(objectID, streamID, clientID, operationID,
+        ioBufferFrameSize, ioCycleInfo, ioMainBuffer, ioSecondaryBuffer);
+    rings_->internalIOInFlight.fetch_sub(1);
+    return status;
+}
+
+// Control thread. The seq_cst store and the seq_cst counter form a Dekker pair with the
+// checks above: a DoIO that increments the counter after our load of zero must observe
+// propertyTransport == true, so it cannot touch the rings. A DoIO already in flight is
+// waited for below, which is what keeps the property side and the internal device from
+// ever holding the same ring at once.
+void EnterPropertyTransport(BridgeRings& rings)
+{
+    rings.propertyTransport.store(true);
+    for (std::size_t i = 0; i < kTransportWaitIterations && rings.internalIOInFlight.load() != 0; ++i) {
+        std::this_thread::yield();
     }
 }
 
@@ -175,7 +242,7 @@ BridgeDevices CreateBridgeDevices(std::shared_ptr<const aspl::Context> context)
     intParams.ChannelCount = 2;
     intParams.EnableMixing = true;
 
-    auto internal = std::make_shared<aspl::Device>(context, intParams);
+    auto internal = std::make_shared<GatedInternalDevice>(context, intParams, rings);
     internal->AddStreamAsync(StreamOf(aspl::Direction::Input, 2));
     internal->AddStreamAsync(StreamOf(aspl::Direction::Output, 1));
     (void)internal->SetIsHidden(true);

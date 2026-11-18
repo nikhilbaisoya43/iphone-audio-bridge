@@ -2,7 +2,8 @@
 //
 // Threading contract:
 //   - write() is called only by the producer IO thread.
-//   - read() and requestClear()-consumption happen only on the consumer IO thread.
+//   - read(), drain() and trimToNewest() happen only on the consumer side (the one thread
+//     that moves readIdx_).
 //   - requestClear() may be called from any thread (control path); it only sets a flag
 //     which the consumer honours at the start of its next read(), so the consumer is the
 //     sole writer of the read index and SPSC invariants hold.
@@ -46,11 +47,7 @@ public:
     // zero-filled. Returns the number of real (non-zero-filled) samples.
     std::size_t read(float* dst, std::size_t count) noexcept
     {
-        if (clearPending_.exchange(false, std::memory_order_acquire)) {
-            // Drop everything buffered so far: consumer advances its own read index.
-            readIdx_.store(writeIdx_.load(std::memory_order_acquire),
-                std::memory_order_release);
-        }
+        applyPendingClear();
 
         const std::size_t r = readIdx_.load(std::memory_order_relaxed);
         const std::size_t w = writeIdx_.load(std::memory_order_acquire);
@@ -77,11 +74,9 @@ public:
         if (align == 0) {
             align = 1;
         }
-        if (clearPending_.exchange(false, std::memory_order_acquire)) {
-            readIdx_.store(writeIdx_.load(std::memory_order_acquire), std::memory_order_release);
-        }
+        applyPendingClear();
 
-        const std::size_t r = readIdx_.load(std::memory_order_acquire);
+        const std::size_t r = readIdx_.load(std::memory_order_relaxed);
         const std::size_t w = writeIdx_.load(std::memory_order_acquire);
         std::size_t n = w - r;
         if (n > maxCount) {
@@ -97,6 +92,40 @@ public:
         return n;
     }
 
+    // Consumer side, latency guard. If more than triggerCount samples are buffered, skips
+    // the oldest ones so that the newest keepCount samples remain (keepCount is rounded down
+    // to a multiple of align, so frames stay whole). Does nothing otherwise.
+    // Returns the number of samples skipped (0 when no trim happened).
+    // Only the consumer may call this; it writes readIdx_ like read() does.
+    std::size_t trimToNewest(std::size_t triggerCount, std::size_t keepCount, std::size_t align) noexcept
+    {
+        if (align == 0) {
+            align = 1;
+        }
+        applyPendingClear();
+
+        const std::size_t r = readIdx_.load(std::memory_order_relaxed);
+        const std::size_t w = writeIdx_.load(std::memory_order_acquire);
+        const std::size_t fill = w - r;
+        if (fill <= triggerCount) {
+            return 0;
+        }
+
+        std::size_t keep = keepCount < fill ? keepCount : fill;
+        keep -= keep % align;
+        const std::size_t skip = fill - keep;
+
+        readIdx_.store(r + skip, std::memory_order_release);
+        trims_.fetch_add(1, std::memory_order_relaxed);
+        return skip;
+    }
+
+    // Number of trimToNewest() calls that actually skipped samples since construction.
+    std::size_t trimCount() const noexcept
+    {
+        return trims_.load(std::memory_order_relaxed);
+    }
+
     // Control thread: schedule a flush of all buffered samples on the next read().
     void requestClear() noexcept
     {
@@ -106,9 +135,18 @@ public:
 private:
     static constexpr std::size_t kMask = CapacityPow2 - 1;
 
+    // Consumer side: performs a requestClear() by moving the read index to the write index.
+    void applyPendingClear() noexcept
+    {
+        if (clearPending_.exchange(false, std::memory_order_acquire)) {
+            readIdx_.store(writeIdx_.load(std::memory_order_acquire), std::memory_order_release);
+        }
+    }
+
     alignas(64) std::atomic<std::size_t> writeIdx_{0};
     alignas(64) std::atomic<std::size_t> readIdx_{0};
     alignas(64) std::atomic<bool> clearPending_{false};
+    alignas(64) std::atomic<std::size_t> trims_{0};
     float buffer_[CapacityPow2]{};
 };
 
