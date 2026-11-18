@@ -149,6 +149,9 @@ final class StreamTransport: Transport {
 
 // MARK: - Connection manager
 
+import os
+let usbLog = Logger(subsystem: "com.hasslefree.iphoneaudio.helper", category: "usb")
+
 /// Listens to usbmuxd for attached devices and connects to the iPhone app on IAB.usbPort.
 /// Retries every 2 s while a device is attached and not connected. All state lives on `q`.
 final class USBMux {
@@ -220,6 +223,7 @@ final class USBMux {
             guard let id = (msg["DeviceID"] as? NSNumber)?.intValue else { return }
             let props = msg["Properties"] as? [String: Any]
             let connType = props?["ConnectionType"] as? String ?? "USB"
+            usbLog.info("attached device \(id) type \(connType, privacy: .public)")
             guard connType == "USB" else { return }   // ignore usbmux "Network" (Wi-Fi sync) devices
             attached.insert(id)
             paused = false
@@ -240,6 +244,9 @@ final class USBMux {
             let fd = usbmuxSocket()
             var ok = false
             if fd >= 0 {
+                // Never hang on the Connect reply (would leave `connecting` stuck forever).
+                var tv = timeval(tv_sec: 3, tv_usec: 0)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 let connectMsg: [String: Any] = [
                     "MessageType": "Connect",
                     "DeviceID": id,
@@ -249,8 +256,11 @@ final class USBMux {
                    let reply = usbRecv(fd),
                    (reply["Number"] as? NSNumber)?.intValue == 0 {
                     ok = true
+                    var zero = timeval(tv_sec: 0, tv_usec: 0)   // stream reads block normally
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
                 }
             }
+            usbLog.info("connect device \(id) -> \(ok ? "ok" : "refused/failed", privacy: .public)")
             if !ok && fd >= 0 { Darwin.close(fd) }
             self.q.async { self.connectDone(id, ok ? fd : -1) }
         }.start()

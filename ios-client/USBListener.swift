@@ -24,14 +24,26 @@ final class USBListener {
                 self?.onConnection?(conn)
             }
             l.stateUpdateHandler = { [weak self] state in
-                if case .failed = state {
-                    self?.restartLater()
+                switch state {
+                case .failed, .waiting: self?.restartLater()
+                default: break
                 }
             }
             l.start(queue: queue)
             listener = l
         } catch {
             restartLater()
+        }
+    }
+
+    /// iOS silently invalidates listening sockets while the app is suspended (locked phone, no
+    /// active stream). Call when the app becomes active to get a fresh listener. Accepted
+    /// connections are not affected.
+    func restart() {
+        queue.async {
+            self.listener?.cancel()
+            self.listener = nil
+            self.startOnQueue()
         }
     }
 

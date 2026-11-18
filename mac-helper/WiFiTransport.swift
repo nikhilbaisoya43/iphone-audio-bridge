@@ -9,6 +9,9 @@ final class WiFiTransport {
 
     private let queue = DispatchQueue(label: "wifi.net")
     private var listener: NWListener?
+    /// Strong refs: nothing else owns a peer, and its receive loop only holds it weakly.
+    /// Without this the peer is freed right after accept() and every datagram is dropped.
+    private var peers: [ObjectIdentifier: WiFiPeer] = [:]
 
     func start() {
         queue.async { self.open() }
@@ -36,8 +39,15 @@ final class WiFiTransport {
 
     private func accept(_ conn: NWConnection) {
         let peer = WiFiPeer(conn)
+        let id = ObjectIdentifier(peer)
+        peers[id] = peer
+        peer.onFinished = { [weak self] in
+            self?.queue.async { self?.peers[id] = nil }
+        }
         onPeer?(peer)                 // handlers are installed here, before any receive starts
         peer.start(queue: queue)
+        // A flow that never says hello (or a stale one) is dropped after 15 s of silence.
+        peer.armIdleTimeout(queue: queue, seconds: 15)
     }
 }
 
@@ -46,8 +56,12 @@ final class WiFiPeer: Transport {
     let kind = "Wi-Fi"
     var onPacket: ((Packet) -> Void)?
     var onClose: (() -> Void)?
+    /// Owner-only hook (WiFiTransport), independent of onClose.
+    var onFinished: (() -> Void)?
 
     private let conn: NWConnection
+    private var lastRx = DispatchTime.now()
+    private var idleTimer: DispatchSourceTimer?
     private let lock = NSLock()
     private var closed = false
 
@@ -74,10 +88,23 @@ final class WiFiPeer: Transport {
                 return
             }
             if let d = data, let p = Packet.decode(d) {
+                self.lastRx = DispatchTime.now()
                 self.onPacket?(p)
             }
             if !self.isClosed { self.receiveNext() }
         }
+    }
+
+    func armIdleTimeout(queue: DispatchQueue, seconds: Double) {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + seconds, repeating: seconds)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let idle = Double(DispatchTime.now().uptimeNanoseconds - self.lastRx.uptimeNanoseconds) / 1e9
+            if idle >= seconds { self.close() }
+        }
+        idleTimer = t
+        t.resume()
     }
 
     private var isClosed: Bool {
@@ -99,9 +126,14 @@ final class WiFiPeer: Transport {
         if closed { lock.unlock(); return }
         closed = true
         lock.unlock()
+        idleTimer?.cancel()
+        idleTimer = nil
         let cb = onClose
+        let fin = onFinished
         onClose = nil
         onPacket = nil
+        onFinished = nil
         cb?()
+        fin?()
     }
 }

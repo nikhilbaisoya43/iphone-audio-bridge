@@ -17,6 +17,20 @@ final class AudioEngine: ObservableObject {
 
     @Published private(set) var hasWiredOutput = false
     @Published private(set) var lastError: String?
+    /// Call mode = .voiceChat + voice processing (AEC/noise suppression, phone-call quality).
+    /// Off (default) = .default mode, no processing, full-band stereo. Persisted.
+    @Published private(set) var callMode: Bool = UserDefaults.standard.bool(forKey: "callMode")
+
+    /// Main thread. Restarts audio with the new mode if it is running.
+    func setCallMode(_ on: Bool) {
+        guard on != callMode else { return }
+        callMode = on
+        UserDefaults.standard.set(on, forKey: "callMode")
+        if wantRunning { startWithRetry(attempt: 0) }
+    }
+
+    /// Diagnostics only (read off-main).
+    var isRunning: Bool { engine.isRunning }
 
     /// Playback gain 0...1. Stored behind a raw pointer so the render block reads it without ARC or locks.
     var gain: Float {
@@ -49,37 +63,89 @@ final class AudioEngine: ObservableObject {
     }
 
     /// Configures the session and starts the engine. Errors are published in `lastError`.
+    /// Asks for mic permission first; without a mic, Mac audio still plays (speaker only).
     func start() {
         wantRunning = true
         lastError = nil
-        do {
-            try buildAndStart()
-        } catch {
-            lastError = "Audio start failed: \(error)"
+        switch avSession.recordPermission {
+        case .granted:
+            micAllowed = true
+            startWithRetry(attempt: 0)
+        case .denied:
+            micAllowed = false
+            lastError = "Microphone is off for Mac Audio (Settings > Mac Audio > Microphone). Playing Mac audio only."
+            startWithRetry(attempt: 0)
+        default:
+            avSession.requestRecordPermission { [weak self] ok in
+                DispatchQueue.main.async {
+                    guard let self = self, self.wantRunning else { return }
+                    self.micAllowed = ok
+                    if !ok { self.lastError = "Microphone permission denied. Playing Mac audio only." }
+                    self.startWithRetry(attempt: 0)
+                }
+            }
         }
+    }
+
+    private var micAllowed = true
+    private var retryWork: DispatchWorkItem?
+
+    /// The mic input often reports 0 Hz for a moment after a route change (earphones in/out,
+    /// cable unplugged). Retry a few times; if the mic still isn't there, run speaker-only and
+    /// keep retrying the mic in the background.
+    private func startWithRetry(attempt: Int) {
+        retryWork?.cancel()
+        guard wantRunning else { return }
+        do {
+            try buildAndStart(withMic: micAllowed)
+            if micAllowed { lastError = nil }
+        } catch {
+            if micAllowed && attempt < 5 {
+                schedule(after: 0.4) { [weak self] in self?.startWithRetry(attempt: attempt + 1) }
+                return
+            }
+            do {
+                try buildAndStart(withMic: false)
+                lastError = micAllowed ? "Mic not available yet (\(error)). Playing Mac audio; retrying mic…" : lastError
+                if micAllowed { schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) } }
+            } catch {
+                lastError = "Audio start failed: \(error)"
+                schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) }
+            }
+        }
+    }
+
+    private func schedule(after s: Double, _ f: @escaping () -> Void) {
+        let w = DispatchWorkItem(block: f)
+        retryWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: w)
     }
 
     /// Stops the engine and releases the audio session.
     func stop() {
         wantRunning = false
+        retryWork?.cancel()
         discardEngine()
         try? avSession.setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
     // MARK: - Build
 
-    private func buildAndStart() throws {
-        try avSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+    private func buildAndStart(withMic: Bool) throws {
+        try avSession.setCategory(.playAndRecord, mode: callMode ? .voiceChat : .default,
+                                  options: [.allowBluetoothA2DP])
         try avSession.setPreferredSampleRate(IAB.sampleRate)
         try avSession.setPreferredIOBufferDuration(0.01)
         try avSession.setActive(true)
 
         discardEngine()
         let eng = engine
-        // Must be set before any node is connected or the engine is started.
-        try eng.inputNode.setVoiceProcessingEnabled(true)
+        if withMic && callMode {
+            // Must be set before any node is connected or the engine is started.
+            try eng.inputNode.setVoiceProcessingEnabled(true)
+        }
         try buildPlayback(on: eng)
-        try buildMic(on: eng)
+        if withMic { try buildMic(on: eng) }
         try eng.start()
         updateWiredState()
     }
@@ -176,13 +242,36 @@ final class AudioEngine: ObservableObject {
         source = nil
     }
 
-    /// Restarts the engine after interruption, route change or engine reconfiguration (if the user still wants audio).
+    /// Diagnostics (read off-main): how often the engine was restarted / rebuilt.
+    private(set) var diagRestarts = 0
+    private(set) var diagRebuilds = 0
+    private var recoverWork: DispatchWorkItem?
+
+    /// Coalesces bursts of route/config notifications (voice processing itself fires one right
+    /// after start) into a single recovery 300 ms later.
+    private func scheduleRecover() {
+        recoverWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.recover() }
+        recoverWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+    }
+
+    /// Restarts the engine after interruption, route change or engine reconfiguration (if the user
+    /// still wants audio). First tries to restart the SAME engine (graph and tap stay valid);
+    /// only rebuilds when that fails. Rebuilding on every config change caused an endless
+    /// rebuild loop (each new engine fires its own config change).
     private func recover() {
         guard wantRunning, !engine.isRunning else { return }
         do {
-            try buildAndStart()
+            try avSession.setActive(true)
+            engine.prepare()
+            try engine.start()
+            diagRestarts += 1
+            updateWiredState()
+            return
         } catch {
-            lastError = "Audio restart failed: \(error)"
+            diagRebuilds += 1
+            startWithRetry(attempt: 0)
         }
     }
 
@@ -202,7 +291,7 @@ final class AudioEngine: ObservableObject {
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
                                         object: nil, queue: .main) { [weak self] _ in
             self?.updateWiredState()
-            self?.recover()
+            self?.scheduleRecover()
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
                                         object: nil, queue: .main) { [weak self] _ in
@@ -212,7 +301,7 @@ final class AudioEngine: ObservableObject {
         observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange,
                                         object: nil, queue: .main) { [weak self] note in
             guard let self = self, let e = note.object as? AVAudioEngine, e === self.engine else { return }
-            self.recover()
+            self.scheduleRecover()
         })
     }
 
@@ -221,7 +310,7 @@ final class AudioEngine: ObservableObject {
               let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         // Engine stops by itself when an interruption begins; resume as soon as the system says it ended.
         if kind == .ended {
-            recover()
+            scheduleRecover()
         }
     }
 }

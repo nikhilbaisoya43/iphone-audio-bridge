@@ -35,6 +35,14 @@ struct ContentView: View {
                         in: 0...1)
                 }
 
+                Section {
+                    Toggle("Call mode", isOn: Binding(
+                        get: { audio.callMode },
+                        set: { audio.setCallMode($0) }))
+                } footer: {
+                    Text("Off = full stereo quality (best with wired earphones). On = iPhone echo + noise cancellation, phone-call sound quality.")
+                }
+
                 Section("Macs on Wi-Fi") {
                     if browser.macs.isEmpty {
                         Text("Searching...").foregroundColor(.secondary)

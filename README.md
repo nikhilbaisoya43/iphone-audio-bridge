@@ -1,104 +1,205 @@
-# iPhone Speaker & Mic
+<p align="center">
+  <img src="docs/icon-256.png" width="128" height="128" alt="iPhone Audio Bridge icon">
+</p>
 
-Use a wired (or Wi-Fi connected) iPhone as a Mac audio device. Once connected, **"iPhone Speaker & Mic"** appears in System Settings > Sound and in apps like Zoom and Meet. Mac audio goes to the phone's speaker, and the phone's microphone is the Mac's input.
+<h1 align="center">iPhone Audio Bridge</h1>
 
-Scope v1: iPhone only, one phone at a time, USB cable or Wi-Fi.
+<p align="center">
+  Turn your iPhone and its wired earphones into a real Mac speaker and microphone.<br>
+  <b>"iPhone Speaker &amp; Mic"</b> appears in Control Center, System Settings and every app: Zoom, Meet, FaceTime, Music.
+</p>
 
-Layout: `driver/` (Core Audio driver, C++), `mac-helper/` (menu bar app), `ios-client/` (iPhone app), `shared/` (protocol, Opus, jitter buffer), `installer/` (package scripts). Design: see `SPEC.md`.
+<p align="center">
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple">
+  <img alt="iOS 16+" src="https://img.shields.io/badge/iOS-16%2B-black?logo=apple">
+  <img alt="Swift" src="https://img.shields.io/badge/Swift-5-orange?logo=swift">
+  <img alt="C++17" src="https://img.shields.io/badge/C%2B%2B-17-blue?logo=cplusplus">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green">
+</p>
 
-## Requirements
+---
 
-- macOS 13+ on the Mac, iOS 16+ on the iPhone
-- Xcode 15+ (full app, not only Command Line Tools)
-- `brew install cmake xcodegen`
-- Apple Developer account, only for a notarized `.pkg`. Without it, install by right-clicking the `.pkg` and choosing Open.
+## Why
+
+Your Mac's built-in mic picks up the room, and Bluetooth headsets add lag and switch to low-quality "headset mode" in calls. Most people already have an iPhone and a pair of wired earphones. iPhone Audio Bridge makes that pair a native Mac audio device. You don't need Terminal, IP addresses or a dongle.
+
+## Features
+
+- **Native Mac audio device.** A Core Audio driver adds "iPhone Speaker & Mic" as an output and an input. It shows up only while a phone is connected.
+- **USB or Wi-Fi.**
+  - Plug in the cable and it connects automatically (via `usbmuxd`), with no Wi-Fi needed.
+  - Without a cable, the Mac is found on the local network (Bonjour) and you connect with one tap.
+- **Opus audio.** Mac → iPhone is 48 kHz stereo at 128 kbps. iPhone → Mac is 48 kHz mono. A jitter buffer covers Wi-Fi hiccups.
+- **HiFi or Call mode.**
+  - HiFi (default) gives full-band stereo.
+  - Call mode switches on the iPhone's own echo cancellation and noise suppression.
+- **Keeps playing with the iPhone locked**, using background audio.
+- **Volume keys.** The Mac volume keys control the iPhone output.
+- **Menu bar app** on the Mac, and a one-screen app on the iPhone.
+
+## How it works
+
+```
+ Zoom / Meet / Music                                  iPhone + wired earphones
+        │  ▲                                                    ▲  │
+ play   ▼  │ record                                     speaker │  ▼ mic
+ ┌──────────────────────┐     ┌──────────────────┐     ┌──────────────────────┐
+ │ iPhone Speaker & Mic │◀──▶│  MacAudioBridge  │◀──▶│     Audio Bridge     │
+ │ Core Audio driver    │ HAL │  menu bar app    │Opus │     iOS app          │
+ │ (libASPL, C++)       │loop-│  Opus · jitter   │ over│ AVAudioEngine        │
+ │                      │back │  usbmux · Bonjour│ USB │ voice processing     │
+ └──────────────────────┘     └──────────────────┘ /UDP└──────────────────────┘
+```
+
+- **Driver** (`driver/`): an AudioServerPlugIn built with [libASPL](https://github.com/gavv/libASPL). It exposes two devices:
+  - the public **iPhone Speaker & Mic**;
+  - a hidden **iPhone Bridge (Internal)**. Two lock-free ring buffers loop audio between the two devices, so the helper app reads and writes plain Core Audio. There is no shared memory, which matters because the driver runs sandboxed.
+- **Mac helper** (`mac-helper/`): a SwiftUI menu bar app. It does Opus encode and decode, and runs a Bonjour UDP listener and a minimal `usbmuxd` client for USB. It also syncs the volume and shows or hides the public device through a custom driver property.
+- **iOS app** (`ios-client/`): SwiftUI, `AVAudioEngine`, and `Network.framework` (`NWBrowser` and a TCP listener for USB).
+- **Shared** (`shared/`): a 12-byte wire protocol, the Opus codec (Apple's built-in, no libopus), the jitter buffer and a real-time-safe ring buffer.
+
+The full design notes are in [SPEC.md](SPEC.md).
+
+## Status
+
+Early but working. Tested on an iPhone 12 (iOS 26) with macOS 26 (Apple Silicon), over both USB and Wi-Fi.
+
+| | |
+|---|---|
+| Driver loads; device appears and disappears on connect | ✅ |
+| USB auto-connect, Wi-Fi discovery + connect | ✅ |
+| Mac audio → iPhone earphones | ✅ |
+| iPhone mic → Mac | ✅ streaming. Not yet tested in a Zoom or Meet call |
+| Volume keys → iPhone | ⏳ not yet tested |
+| Notarized installer / App Store / TestFlight | ⏳ needs a paid Apple Developer account |
+
+## Install
+
+### Mac
+
+Build the installer (see [Build](#build)), then double-click `build/pkg/iPhoneAudioBridge-<version>.pkg`. It installs:
+- the driver to `/Library/Audio/Plug-Ins/HAL/`;
+- the menu bar app to `/Applications/`.
+
+It then restarts Core Audio. Allow the **Microphone** and **Local Network** prompts when they appear.
+
+Without a Developer ID signature, macOS may block the package. Right-click it and choose **Open**.
+
+### iPhone
+
+Apple only allows signed apps on an iPhone. There are three ways to get this one on your phone:
+
+| Way | Cost | Note |
+|---|---|---|
+| **Xcode** + free Apple ID (recommended to start) | Free | Open the project, pick your iPhone, Run. The free signature expires after **7 days**; Run again to refresh. |
+| AltStore / Sideloadly with the CI-built `.ipa` | Free | The `.ipa` is in the [Actions](../../actions) artifacts. These tools can refresh the app automatically. |
+| TestFlight / App Store | $99/yr Apple Developer | No expiry and no cable, but needs that account. Not set up yet. |
+
+First run on the iPhone:
+1. Turn on **Settings → Privacy & Security → Developer Mode**.
+2. Trust the developer under **Settings → General → VPN & Device Management**.
+3. Allow **Microphone** and **Local Network** when the app asks.
+
+## Use
+
+1. Plug in your wired earphones and open **Audio Bridge** on the iPhone.
+2. **USB:** connect the cable and it connects by itself. **Wi-Fi:** tap your Mac in the list.
+3. On the Mac, choose **iPhone Speaker & Mic** in Control Center → Sound, or in your meeting app.
+4. Lock the phone if you like; audio keeps playing.
+
+> The iPhone app must be **open** to start a connection. iOS does not let a suspended app accept a new connection. Once audio is streaming, it keeps running in the background.
 
 ## Build
 
-Driver:
+Requirements:
+- **Xcode 15+**, the full app, not only the Command Line Tools;
+- `brew install cmake xcodegen`;
+- macOS 13+, iOS 16+.
 
 ```bash
+# Driver
 cmake -S driver -B build/driver -DCMAKE_BUILD_TYPE=Release
-cmake --build build/driver        # -> build/driver/iPhoneAudio.driver
-```
+cmake --build build/driver                      # -> build/driver/iPhoneAudio.driver
 
-Mac app:
+# Xcode project (Mac helper + iOS app)
+xcodegen generate                               # -> iPhoneAudioBridge.xcodeproj
 
-```bash
-xcodegen generate                 # creates iPhoneAudioBridge.xcodeproj
+# Mac helper
 xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme MacAudioBridge \
-    -configuration Release -derivedDataPath build/xcode build
-# -> build/xcode/Build/Products/Release/MacAudioBridge.app
+  -configuration Release -derivedDataPath build/dd build
+
+# iOS app: build and install to a connected iPhone
+xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme iPhoneAudioClient \
+  -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+  DEVELOPMENT_TEAM=<your team id> -allowProvisioningUpdates build
+xcrun devicectl device install app --device <udid> \
+  build/dd/Build/Products/Debug-iphoneos/iPhoneAudioClient.app
+
+# Mac installer
+installer/build_pkg.sh                          # -> build/pkg/iPhoneAudioBridge-1.0.0.pkg
 ```
 
-iPhone app: open `iPhoneAudioBridge.xcodeproj` in Xcode, select the `iPhoneAudioClient` scheme and your iPhone, then Run.
-
-### Signing
-
-Set your Team ID in `project.yml` (`DEVELOPMENT_TEAM: "XXXXXXXXXX"`), then run `xcodegen generate` again. Without a Team ID, Xcode can sign with a free Apple ID; builds on a free account expire after 7 days.
-
-## Make the installer (.pkg)
-
-```bash
-installer/build_pkg.sh
-# -> build/pkg/iPhoneAudioBridge-1.0.0.pkg
-```
-
-This runs both builds above and packages the driver (to `/Library/Audio/Plug-Ins/HAL/`) and the Mac app (to `/Applications/`). The post-install step restarts Core Audio and opens the app.
-
-Options (environment variables):
+Installer options are set through environment variables:
 
 | Variable | Purpose |
 |---|---|
-| `SKIP_BUILD=1` | Use existing builds. Set `DRIVER_PATH` / `APP_PATH` if they are elsewhere. |
-| `VERSION=1.2.0` | Package version (default `1.0.0`). |
-| `OUT_DIR=...` | Output folder (default `build/pkg`). |
-| `SIGN_APP="Developer ID Application: Name (TEAMID)"` | Sign the driver and app. |
-| `SIGN_INSTALLER="Developer ID Installer: Name (TEAMID)"` | Sign the `.pkg`. |
-| `NOTARY_PROFILE=name` | Notarize and staple the `.pkg`. Needs `SIGN_INSTALLER`, and a profile created with `xcrun notarytool store-credentials`. |
+| `SKIP_BUILD=1` | Use existing builds (`DRIVER_PATH`, `APP_PATH` to override). |
+| `VERSION=1.2.0` | Package version. |
+| `CMAKE_ARGS=...` | Extra CMake flags, e.g. `-DCMAKE_OSX_SYSROOT=...`. |
+| `SIGN_APP="Developer ID Application: …"` | Sign the driver and app. |
+| `SIGN_INSTALLER="Developer ID Installer: …"` | Sign the `.pkg`. |
+| `NOTARY_PROFILE=name` | Notarize and staple (`xcrun notarytool store-credentials` first). |
 
-Example for a notarized release:
+The app icon is generated by `tools/make_icon.swift`.
 
-```bash
-SIGN_APP="Developer ID Application: Your Name (TEAMID)" \
-SIGN_INSTALLER="Developer ID Installer: Your Name (TEAMID)" \
-NOTARY_PROFILE=iab-notary \
-installer/build_pkg.sh
-```
-
-Uninstall (asks for confirmation):
-
-```bash
-sudo installer/uninstall.sh
-```
-
-## Install and test
-
-1. Double-click the `.pkg`. Enter your admin password. The Mac app starts after install.
-2. On the iPhone, open **iPhone Speaker & Mic** (the iPhone app). Pick your Mac in the list (Wi-Fi), or connect the cable and it appears directly. Tap **Connect**.
-3. On the Mac, check System Settings > Sound: **iPhone Speaker & Mic** shows up while connected and disappears on disconnect.
-4. In Zoom (or Meet), set **Speaker** and **Microphone** to **iPhone Speaker & Mic**. Call yourself or another device to check both directions.
-5. Press the Mac volume keys. The iPhone output volume should change within about 200 ms.
-
-USB vs Wi-Fi: USB gives lower and steadier latency. Wi-Fi works without a cable, but needs both devices on the same network.
+Uninstall: `sudo installer/uninstall.sh`. It asks before it deletes anything.
 
 ## Troubleshooting
 
-- **Device does not appear**: check the iPhone app says Connected. Then check the driver loaded:
-  ```bash
-  system_profiler SPAudioDataType | grep -A3 "iPhone"
-  ```
-  Restart Core Audio if needed: `sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod`.
-- **Core Audio logs**:
-  ```bash
-  log stream --predicate 'process == "coreaudiod" OR process == "Core Audio Driver Service"'
-  ```
-- **Wi-Fi not found**: on the iPhone, allow **Local Network** access for the app (Settings > Privacy & Security > Local Network). Both devices must be on the same network, and the network must allow local discovery (Bonjour).
-- **No sound from the iPhone**: check the iPhone volume and the output in Zoom. Check that the iPhone is not in silent or Focus mode with audio blocked.
-- **Mac microphone prompt**: if the Mac app asks for microphone access, allow it in System Settings > Privacy & Security > Microphone.
+**Device doesn't appear on the Mac**
+- Make sure the iPhone app is open and shows *Connected*.
+- `system_profiler SPAudioDataType | grep -A3 iPhone`
+- Restart Core Audio: `sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod`
 
-## Known limits
+**Wi-Fi: Mac not in the list, or "No data from Mac"**
+- Allow **Local Network** for the app on both sides:
+  - iPhone: Settings → Privacy & Security → Local Network;
+  - Mac: System Settings → Privacy & Security → Local Network.
+- Some office and hotel networks block devices from talking to each other. Use the iPhone's Personal Hotspot or the cable instead.
 
-- Latency: about 40-60 ms over USB, 60-120 ms over Wi-Fi. Fine for calls, not for music production.
+**Sound is "phone-call" quality**
+- Turn **Call mode** off in the iPhone app. Wired earphones don't need echo cancellation.
+
+**iPhone 12 or later without a headphone jack**
+- Lightning or USB-C earphones and the USB cable share one port. Use Wi-Fi, or a splitter/dock.
+
+**Logs**
+```bash
+log stream --predicate 'subsystem == "com.hasslefree.iphoneaudio.helper"'      # Mac helper
+log stream --predicate 'process == "coreaudiod" OR process == "Core Audio Driver Service"'
+```
+
+## Limits
+
+- Latency is about 40–60 ms over USB and 60–120 ms over Wi-Fi. That's fine for calls and video, but not for music production.
 - One iPhone at a time.
-- iPhone only in v1. The wire protocol is open for other phones later.
+- iPhone only for now. The wire protocol is simple and open, so an Android client is possible.
+- Bluetooth isn't supported. iOS can't act as a Bluetooth headset for a Mac, and BLE is too slow for two-way audio.
+
+## Project layout
+
+```
+driver/        Core Audio HAL plug-in (C++17, libASPL, CMake)
+mac-helper/    macOS menu bar app (Swift, SwiftUI)
+ios-client/    iPhone app (Swift, SwiftUI, AVAudioEngine)
+shared/        Wire protocol, Opus codec, jitter + ring buffers (Swift, both apps)
+installer/     pkgbuild/productbuild scripts, postinstall, uninstall
+tools/         Icon generator
+SPEC.md        Design notes
+```
+
+## License
+
+[MIT](LICENSE) © 2026 Nikhil Baisoya
+
+Built on [libASPL](https://github.com/gavv/libASPL) (MIT). Not affiliated with Apple. iPhone, Mac and macOS are trademarks of Apple Inc.

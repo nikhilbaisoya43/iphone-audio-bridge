@@ -99,6 +99,7 @@ final class AppState: ObservableObject {
             return
         }
         guard p.type == .hello else { return }
+        usbLog.info("hello via \(t.kind, privacy: .public), busy: \(self.session != nil)")
         if session != nil || !driverInstalled {
             t.send(.bye)           // busy (or no driver): tell the phone and drop this peer
             t.close()
@@ -143,9 +144,11 @@ final class AppState: ObservableObject {
         }
         session = s
         connection = ConnectionInfo(name: remoteName ?? "iPhone", kind: t.kind, rttMs: nil)
+        usbLog.info("session start via \(t.kind, privacy: .public)")
     }
 
     private func endSession(_ s: Session, sendBye: Bool) {
+        usbLog.info("session end (bye: \(sendBye))")
         if session === s {
             session = nil
             connection = nil

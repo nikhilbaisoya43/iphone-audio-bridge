@@ -15,6 +15,7 @@ settings:
     # with a free Apple ID in Xcode. See README.md, "Signing".
     DEVELOPMENT_TEAM: ""
     GENERATE_INFOPLIST_FILE: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
 targets:
   MacAudioBridge:
@@ -26,6 +27,7 @@ targets:
         includes: ["*.swift"]
       - path: mac-helper
         includes: ["*.swift"]
+      - path: mac-helper/Assets.xcassets
     settings:
       base:
         PRODUCT_NAME: MacAudioBridge
@@ -43,6 +45,7 @@ targets:
         includes: ["*.swift"]
       - path: ios-client
         includes: ["*.swift"]
+      - path: ios-client/Assets.xcassets
     settings:
       base:
         PRODUCT_NAME: iPhoneAudioClient

@@ -34,7 +34,7 @@ final class Session {
 
     /// Sets up codecs and the tick timer, then brings up the driver (conn=1 + IOProc) and sends hello.
     func start() -> Bool {
-        let enc = OpusEncoder(channels: IAB.speakerChannels)   // nil -> PCM16 fallback
+        let enc = OpusEncoder(channels: IAB.speakerChannels, bitRate: 128_000)   // nil -> PCM16 fallback
         let dec = OpusDecoder(channels: IAB.micChannels)       // nil -> incoming Opus packets are dropped
         deviceIO.speakerRing.clear()
         deviceIO.micRing.clear()

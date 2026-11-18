@@ -33,12 +33,27 @@ final class Browser: ObservableObject {
             list.sort { $0.name < $1.name }
             self?.macs = list
         }
-        b.stateUpdateHandler = { [weak self] state in
-            if case let .failed(error) = state {
-                self?.failure = "Bonjour browse failed: \(error)"
+        b.stateUpdateHandler = { [weak self, weak b] state in
+            guard let self = self, let b = b, b === self.browser else { return }
+            switch state {
+            case .ready:
+                self.failure = nil
+            case .failed:
+                // Typically "defunct connection" after the app was suspended: recreate it.
+                self.restart(after: 1)
+            default:
+                break
             }
         }
         b.start(queue: .main)
         browser = b
+    }
+
+    /// Throws away the current browser and starts a fresh one. Call when the app becomes active:
+    /// iOS kills mDNS connections of suspended apps.
+    func restart(after delay: Double = 0) {
+        browser?.cancel()
+        browser = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.start() }
     }
 }
