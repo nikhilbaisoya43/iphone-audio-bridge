@@ -100,12 +100,19 @@ public final class JitterBuffer {
     }
 
     public func pop() -> Output {
-        guard let n = nextSeq else { return .empty }
+        guard var n = nextSeq else { return .empty }
         if !primed {
             // Re-prime at targetDepth, or play a short tail once no frame has arrived for tailHoldMs.
             let stalled = !frames.isEmpty && lastInsertMs.map { clock() - $0 >= JitterBuffer.tailHoldMs } == true
             guard frames.count >= targetDepth || stalled else { return .empty }
             primed = true
+            // After an underrun the held frames may start far ahead of nextSeq (lost packets). Jump to them
+            // instead of emitting one .missing per lost frame and staying behind live.
+            if let oldest = frames.keys.min(by: { Int16(bitPattern: $0 &- n) < Int16(bitPattern: $1 &- n) }),
+               Int16(bitPattern: oldest &- n) > Int16(targetDepth) {
+                n = oldest
+                nextSeq = oldest
+            }
         }
         if let f = frames.removeValue(forKey: n) { nextSeq = n &+ 1; return .frame(f) }
         if frames.isEmpty { primed = false; return .empty } // underrun: re-buffer

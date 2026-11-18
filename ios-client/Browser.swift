@@ -40,7 +40,13 @@ final class Browser: ObservableObject {
             switch state {
             case .ready:
                 self.failure = nil
-            case .failed:
+            case .waiting(let error):
+                // Local Network access denied: the browser waits forever. Say so instead of "Searching...".
+                if Browser.isPermissionError(error) { self.failure = Browser.localNetworkMessage }
+            case .failed(let error):
+                self.failure = Browser.isPermissionError(error)
+                    ? Browser.localNetworkMessage
+                    : "Local network search failed: \(error)"
                 // Typically "defunct connection" after the app was suspended: recreate it.
                 self.restart(after: 1)
             default:
@@ -49,6 +55,17 @@ final class Browser: ObservableObject {
         }
         b.start(queue: .main)
         browser = b
+    }
+
+    static let localNetworkMessage = "Allow Local Network access for Audio Bridge in Settings"
+
+    /// kDNSServiceErr_PolicyDenied (-65570) is what iOS reports when Local Network access is off.
+    static func isPermissionError(_ e: NWError) -> Bool {
+        switch e {
+        case .dns(let code): return code == -65570
+        case .posix(let code): return code == .EPERM || code == .EACCES
+        default: return false
+        }
     }
 
     /// Stops browsing (main queue). Used while a session is active to save battery.

@@ -19,7 +19,7 @@ enum MicNotifier {
     private static let id = "mic-waiting"
     private static var askedOnce = false
 
-    /// Asks for alert/sound permission the first time a session starts (iOS prompts only once anyway).
+    /// Asks for alert/sound permission the first time a pending situation happens (iOS prompts only once anyway).
     static func requestAuthorizationOnce() {
         guard !askedOnce else { return }
         askedOnce = true
@@ -56,7 +56,7 @@ final class AudioEngine: ObservableObject {
     @Published private(set) var callMode: Bool = UserDefaults.standard.bool(forKey: "callMode")
     /// The mic is capturing (record configuration running).
     @Published private(set) var micOn = false
-    /// The Mac wants the mic but iOS will not start recording yet (app not active, or start failed).
+    /// The Mac wants the mic but iOS will not start recording yet (app not active, interruption, or start failed).
     @Published private(set) var micPending = false
 
     /// Main thread. Restarts the mic configuration if it is running.
@@ -81,9 +81,14 @@ final class AudioEngine: ObservableObject {
     /// True when the current engine's inputNode was touched (voice processing or tap). Only then
     /// is inputNode used when the engine is discarded.
     private var engineTouchedInput = false
+    /// True when the current engine was built with the mic tap (set after a successful start).
+    private var engineHasMic = false
     private var source: AVAudioSourceNode?
     private var wantRunning = false
     private var micWanted = false       // the Mac wants the mic (setMicEnabled)
+    private var micNotified = false     // the unlock notification is posted for the current pending episode
+    private var micFailedRoute: String? // input route when the last mic attempt failed (route-change retry guard)
+    private var micBackoffStep = 0      // index into the 3 -> 6 -> 12 -> 30 s retry schedule
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -106,21 +111,51 @@ final class AudioEngine: ObservableObject {
         wantRunning = true
         micWanted = false
         lastError = nil
-        MicNotifier.requestAuthorizationOnce()
+        micFailedRoute = nil
+        micBackoffStep = 0
+        cancelMicRetry()
         startWithRetry(attempt: 0)
     }
 
     /// Main thread. true: capture the mic as soon as iOS allows it (permission, app active).
     /// false: back to playback-only. Playback keeps running in both cases.
     func setMicEnabled(_ on: Bool) {
+        let changed = on != micWanted
         micWanted = on
         guard wantRunning else { return }
         if !on {
+            cancelMicRetry()
+            micBackoffStep = 0
             setPending(false)
             if micOn { startWithRetry(attempt: 0) }
             return
         }
         guard !micOn else { return }
+        // The Mac repeats .mode; a repeat that changes nothing must not start another mic attempt.
+        if !changed && (micPending || micRetryWork != nil) { return }
+        cancelMicRetry()
+        micBackoffStep = 0
+        tryMic()
+    }
+
+    /// Call when the app becomes active. A mic request that is still wanted but not running is retried now.
+    func appDidBecomeActive() {
+        guard wantRunning, micWanted, !micOn else { return }
+        cancelMicRetry()
+        micBackoffStep = 0
+        tryMic()
+    }
+
+    private var micAllowedNow: Bool {
+        micWanted && avSession.recordPermission == .granted && isActive
+    }
+
+    private var isActive: Bool {
+        UIApplication.shared.applicationState == .active
+    }
+
+    /// Mic wanted and not running: start it if iOS allows, otherwise ask for permission or wait for the app to be active.
+    private func tryMic() {
         switch avSession.recordPermission {
         case .granted:
             if isActive {
@@ -149,35 +184,33 @@ final class AudioEngine: ObservableObject {
         }
     }
 
-    /// Call when the app becomes active. A mic request that was waiting for an unlocked phone is retried.
-    func appDidBecomeActive() {
-        guard wantRunning, micWanted, micPending else { return }
-        setMicEnabled(true)
-    }
-
-    private var micAllowedNow: Bool {
-        micWanted && avSession.recordPermission == .granted && isActive
-    }
-
-    private var isActive: Bool {
-        UIApplication.shared.applicationState == .active
-    }
-
     private func ensurePlayback() {
         if !engine.isRunning { startWithRetry(attempt: 0) }
     }
 
-    private func setPending(_ on: Bool) {
-        guard on != micPending else { return }
-        micPending = on
-        if on { MicNotifier.post() } else { MicNotifier.clear() }
+    /// on = true: the mic is wanted but not running. The unlock notification is posted only when the app is
+    /// not active (and once per pending episode). notify = false: flag only (e.g. during an interruption).
+    private func setPending(_ on: Bool, notify: Bool = true) {
+        if on {
+            micPending = true
+            if notify && !isActive && !micNotified {
+                micNotified = true
+                MicNotifier.requestAuthorizationOnce()
+                MicNotifier.post()
+            }
+        } else if micPending || micNotified {
+            micPending = false
+            micNotified = false
+            MicNotifier.clear()
+        }
     }
 
     private var retryWork: DispatchWorkItem?
+    private var micRetryWork: DispatchWorkItem?
 
     /// The mic input often reports 0 Hz for a moment after a route change (earphones in/out,
-    /// cable unplugged). Retry a few times; if the mic still isn't there, run playback-only and
-    /// keep retrying the mic while the app is active.
+    /// cable unplugged). Retry a few times within this attempt. If the mic still isn't there, run playback-only
+    /// (once) and retry the mic later: on route change, when the app becomes active, or on the backoff timer.
     private func startWithRetry(attempt: Int) {
         retryWork?.cancel()
         guard wantRunning else { return }
@@ -185,8 +218,13 @@ final class AudioEngine: ObservableObject {
         do {
             try build(mic: mic)
             micOn = mic
+            if mic {
+                micFailedRoute = nil
+                micBackoffStep = 0
+                cancelMicRetry()
+            }
             if mic || !micWanted { lastError = nil }
-            setPending(micWanted && !mic && avSession.recordPermission != .denied)
+            setPending(micWanted && !mic && !isActive && avSession.recordPermission != .denied)
         } catch {
             if mic && attempt < 5 {
                 schedule(after: 0.4) { [weak self] in self?.startWithRetry(attempt: attempt + 1) }
@@ -194,14 +232,20 @@ final class AudioEngine: ObservableObject {
             }
             do {
                 try build(mic: false)
-                micOn = false
-                setPending(micWanted && avSession.recordPermission != .denied)
-                lastError = micWanted && isActive ? "Mic not available yet (\(error)). Playing Mac audio; retrying mic…" : nil
-                if micWanted && isActive { schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) } }
             } catch {
                 micOn = false
                 lastError = "Audio start failed: \(error)"
                 schedule(after: 3) { [weak self] in self?.startWithRetry(attempt: 0) }
+                return
+            }
+            micOn = false
+            if mic {
+                micFailedRoute = routeKey
+                lastError = "Mic unavailable (\(error)). Playing Mac audio."
+                setPending(false)           // the app is active here: no unlock notification
+                scheduleMicBackoff()
+            } else {
+                setPending(micWanted && !isActive && avSession.recordPermission != .denied)
             }
         }
     }
@@ -212,11 +256,60 @@ final class AudioEngine: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: w)
     }
 
+    /// Identifies the input route (ports and UIDs) so a failed mic is not retried for our own category change.
+    private var routeKey: String {
+        avSession.currentRoute.inputs.map { "\($0.portType.rawValue)|\($0.uid)" }.joined(separator: ",")
+    }
+
+    private func cancelMicRetry() {
+        micRetryWork?.cancel()
+        micRetryWork = nil
+    }
+
+    /// Next mic retry in the 3 -> 6 -> 12 -> 30 s schedule (30 s after that).
+    private func scheduleMicBackoff() {
+        let steps: [Double] = [3, 6, 12, 30]
+        let delay = steps[min(micBackoffStep, steps.count - 1)]
+        micBackoffStep += 1
+        armMicRetry(after: delay)
+    }
+
+    /// One pending mic retry. Only while the app is active: a suspended app gets its retry from didBecomeActive.
+    private func armMicRetry(after delay: Double) {
+        cancelMicRetry()
+        guard wantRunning, micWanted, !micOn, isActive else { return }
+        let w = DispatchWorkItem { [weak self] in
+            self?.micRetryWork = nil
+            self?.tryMic()
+        }
+        micRetryWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    /// Route change: retry the mic at once, but only for real device changes and only if the input route differs
+    /// from the one where the mic last failed.
+    private func routeChanged(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .wakeFromSleep, .routeConfigurationChange:
+            break
+        default:
+            return          // our own category/override changes must not start a retry loop
+        }
+        guard wantRunning, micWanted, !micOn, routeKey != micFailedRoute else { return }
+        micBackoffStep = 0
+        armMicRetry(after: 0.3)
+    }
+
     /// Stops the engine and releases the audio session.
     func stop() {
         wantRunning = false
         micWanted = false
         micOn = false
+        cancelMicRetry()
+        micBackoffStep = 0
+        micFailedRoute = nil
         setPending(false)
         retryWork?.cancel()
         discardEngine()
@@ -248,6 +341,7 @@ final class AudioEngine: ObservableObject {
         try buildPlayback(on: eng)
         if mic { try buildMic(on: eng) }
         try eng.start()
+        engineHasMic = mic
         updateWiredState()
     }
 
@@ -267,18 +361,33 @@ final class AudioEngine: ObservableObject {
         let node = AVAudioSourceNode(format: format) { _, _, frameCount, abl -> OSStatus in
             let list = UnsafeMutableAudioBufferListPointer(abl)
             guard list.count >= 2,
-                  let lp = list[0].mData,
-                  let rp = list[1].mData else { return 0 }
+                  let lraw = list[0].mData,
+                  let rraw = list[1].mData else {
+                // Cannot write stereo: silence whatever channel memory was handed to us.
+                for b in list {
+                    if let p = b.mData {
+                        p.assumingMemoryBound(to: Float.self).update(repeating: 0, count: Int(b.mDataByteSize) / MemoryLayout<Float>.size)
+                    }
+                }
+                return 0
+            }
+            let l = lraw.assumingMemoryBound(to: Float.self)
+            let r = rraw.assumingMemoryBound(to: Float.self)
+            // Every requested frame gets a sample: frames beyond the scratch size or the buffer are silence.
             let cap = min(Int(list[0].mDataByteSize), Int(list[1].mDataByteSize)) / MemoryLayout<Float>.size
-            let frames = min(Int(frameCount), maxFrames, cap)
+            let total = min(Int(frameCount), cap)
+            let frames = min(total, maxFrames)
             _ = ring.read(into: scratch, count: frames * 2, realtime: true)
-            let l = lp.assumingMemoryBound(to: Float.self)
-            let r = rp.assumingMemoryBound(to: Float.self)
             let g = gainPtr.pointee
             var i = 0
             while i < frames {
                 l[i] = scratch[2 * i] * g
                 r[i] = scratch[2 * i + 1] * g
+                i += 1
+            }
+            while i < total {
+                l[i] = 0
+                r[i] = 0
                 i += 1
             }
             return 0
@@ -328,6 +437,7 @@ final class AudioEngine: ObservableObject {
         let touchedInput = engineTouchedInput
         engine = AVAudioEngine()
         engineTouchedInput = false
+        engineHasMic = false
         if touchedInput { old.inputNode.removeTap(onBus: 0) }
         old.stop()
         source = nil
@@ -350,10 +460,15 @@ final class AudioEngine: ObservableObject {
     /// rebuild loop (each new engine fires its own config change).
     private func recover() {
         guard wantRunning, !engine.isRunning else { return }
+        // The Mac stopped wanting the mic during an interruption: rebuild playback-only instead of resuming the tap.
+        if engineHasMic && !micWanted { startWithRetry(attempt: 0); return }
         do {
             try avSession.setActive(true)
             engine.prepare()
             try engine.start()
+            // The tap survives a restart of the same engine. micOn was cleared when an interruption began.
+            micOn = engineHasMic
+            if micOn { setPending(false) }
             updateWiredState()
             return
         } catch {
@@ -374,14 +489,16 @@ final class AudioEngine: ObservableObject {
             self?.handleInterruption(note)
         })
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
-                                        object: nil, queue: .main) { [weak self] _ in
+                                        object: nil, queue: .main) { [weak self] note in
             self?.updateWiredState()
             self?.scheduleRecover()
+            self?.routeChanged(note)
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
                                         object: nil, queue: .main) { [weak self] _ in
-            self?.discardEngine()
-            self?.recover()
+            // The audio server restarted: every engine, node and session object is stale.
+            // A full rebuild in the current configuration (playback-only or record) through the normal start path.
+            self?.startWithRetry(attempt: 0)
         })
         observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange,
                                         object: nil, queue: .main) { [weak self] note in
@@ -393,9 +510,14 @@ final class AudioEngine: ObservableObject {
     private func handleInterruption(_ note: Notification) {
         guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-        // Engine stops by itself when an interruption begins; resume as soon as the system says it ended.
-        if kind == .ended {
-            scheduleRecover()
+        if kind == .began {
+            // A call or Siri takes the mic: show it off until the interruption ends. The Mac still wants it,
+            // so the pending flag stays, but no unlock notification (the phone is not locked).
+            micOn = false
+            setPending(micWanted, notify: false)
+            return
         }
+        // Engine stops by itself when an interruption begins; resume as soon as the system says it ended.
+        scheduleRecover()
     }
 }

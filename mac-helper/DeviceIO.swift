@@ -59,7 +59,8 @@ final class DeviceIO {
     private var publicDevice: AudioObjectID?
     private var runningBlock: AudioObjectPropertyListenerBlock?
     private var stopWork: DispatchWorkItem?
-    /// Main queue. Fired with true when Mac audio starts going to the phone and false when it stops.
+    /// Main queue. FALLBACK ONLY: fired with true when the IOProc starts and false when it stops.
+    /// The property path reports sending from actual pulls (Session.onSpeakerFlow) instead.
     var onIORunning: ((Bool) -> Void)?
     /// How long sending (and the speaker pull) continues after the public device stops running.
     static let idleStopDelay: TimeInterval = 2
@@ -171,11 +172,11 @@ final class DeviceIO {
         }
     }
 
-    /// Reports `sending` changes once (main queue).
+    /// Records `sending` changes once (main queue). Only the fallback IOProc path reports them via onIORunning.
     private func setSending(_ on: Bool) {
         guard sending != on else { return }
         sending = on
-        onIORunning?(on)
+        if ioProcEnabled { onIORunning?(on) }
     }
 
     // MARK: - Driver control

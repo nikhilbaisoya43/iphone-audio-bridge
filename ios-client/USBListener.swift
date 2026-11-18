@@ -19,7 +19,11 @@ final class USBListener {
         let port: NWEndpoint.Port? = NWEndpoint.Port(rawValue: IAB.usbPort)
         guard let usbPort = port else { return }
         do {
-            let l = try NWListener(using: .tcp, on: usbPort)
+            // Loopback only: usbmuxd delivers the USB connection to the phone's loopback. Without this the
+            // listener accepts LAN peers too, who could send hello + mode(micNeeded) and hear the mic.
+            let params = NWParameters.tcp
+            params.requiredInterfaceType = .loopback
+            let l = try NWListener(using: params, on: usbPort)
             l.newConnectionHandler = { [weak self] conn in
                 self?.onConnection?(conn)
             }

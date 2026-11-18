@@ -85,7 +85,7 @@ func usbmuxSocket() -> Int32 {
 // MARK: - Stream transport over a connected usbmux socket
 
 /// Raw TCP stream to the iPhone app (after a successful Connect), framed with StreamFramer.
-final class StreamTransport: Transport {
+final class StreamTransport: HelperTransport {
     let kind = "USB"
     var onPacket: ((Packet) -> Void)?
     var onClose: (() -> Void)?
@@ -105,6 +105,12 @@ final class StreamTransport: Transport {
         Thread { [self] in self.readLoop() }.start()
     }
 
+    /// True once the reader thread has seen EOF or an error.
+    var isClosed: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return closedFlag
+    }
+
     func send(_ p: Packet) {
         let data = StreamFramer.frame(p)
         sendQueue.async { [self] in
@@ -113,6 +119,20 @@ final class StreamTransport: Transport {
             self.stateLock.unlock()
             if !closed { _ = fdWriteAll(self.fd, data) }
         }
+    }
+
+    /// Writes `p` on the send queue and blocks the caller until it is written, or `timeout` passes.
+    func sendAndWait(_ p: Packet, timeout: TimeInterval) {
+        let data = StreamFramer.frame(p)
+        let done = DispatchSemaphore(value: 0)
+        sendQueue.async { [self] in
+            self.stateLock.lock()
+            let closed = self.closedFlag
+            self.stateLock.unlock()
+            if !closed { _ = fdWriteAll(self.fd, data) }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + timeout)
     }
 
     /// Wakes the reader (EOF) without closing the fd; the reader thread does the cleanup.
@@ -156,12 +176,15 @@ final class USBMux {
     /// Called on the usbmux queue once a Connect succeeds. Install handlers on the transport here;
     /// the transport's read thread is started right after this returns.
     var onTransport: ((StreamTransport, Int) -> Void)?
+    /// Called on the main queue when a USB iPhone is attached (after the ConnectionType check).
+    var onAttached: (() -> Void)?
 
     private let q = DispatchQueue(label: "usbmux")
     private var attached = Set<Int>()
     private var current: StreamTransport?
     private var connecting = false
     private var paused = false
+    private var driverMissing = false
 
     func start() {
         q.async { self.openListen() }
@@ -171,6 +194,14 @@ final class USBMux {
     func setPaused(_ p: Bool) {
         q.async {
             self.paused = p
+            self.tryConnect()
+        }
+    }
+
+    /// No connect attempts while the driver is missing (no session could start anyway). Resumes on `false`.
+    func setDriverMissing(_ missing: Bool) {
+        q.async {
+            self.driverMissing = missing
             self.tryConnect()
         }
     }
@@ -225,6 +256,7 @@ final class USBMux {
             guard connType == "USB" else { return }   // ignore usbmux "Network" (Wi-Fi sync) devices
             attached.insert(id)
             paused = false
+            if let cb = onAttached { DispatchQueue.main.async { cb() } }
             tryConnect()
         case "Detached":
             if let id = (msg["DeviceID"] as? NSNumber)?.intValue { attached.remove(id) }
@@ -236,7 +268,7 @@ final class USBMux {
     // MARK: Connect
 
     private func tryConnect() {
-        guard !paused, !connecting, current == nil, let id = attached.sorted().first else { return }
+        guard !paused, !driverMissing, !connecting, current == nil, let id = attached.sorted().first else { return }
         connecting = true
         Thread { [self] in
             let fd = usbmuxSocket()

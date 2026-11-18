@@ -11,19 +11,25 @@ struct ConnectionInfo: Equatable {
 /// Owns everything in the helper. All mutations happen on the main queue;
 /// transports and the session hop here with DispatchQueue.main.async.
 /// Only one session is active; USB is preferred over Wi-Fi.
+/// @Published setters are guarded so a value is published only when it changes.
 final class AppState: ObservableObject {
     @Published private(set) var connection: ConnectionInfo?
     @Published private(set) var driverInstalled: Bool
-    @Published private(set) var launchAtLogin: Bool
+    @Published private(set) var launchAtLogin = false
+    /// The login item is registered but waits for approval in System Settings → Login Items.
+    @Published private(set) var loginNeedsApproval = false
     @Published private(set) var latencyChoice: LatencyChoice
     /// Effective profile while a session is active, nil otherwise.
     @Published private(set) var profile: LatencyProfile?
     /// A Mac app reads the iPhone mic (driver 'mius'). Only meaningful while a session is active.
     @Published private(set) var micNeeded = false
-    /// Mac audio is being sent to the iPhone (the public device runs somewhere).
+    /// Mac audio is really going to the iPhone: pcmo returned frames recently (property path),
+    /// or the IOProc runs (fallback). Not merely "the public device is running".
     @Published private(set) var sendingAudio = false
     /// The session runs on the old-driver IOProc fallback (driver lacks 'pcmo'/'pcmi').
     @Published private(set) var usingFallback = false
+    /// The user pressed Disconnect: no new sessions (Wi-Fi or USB) until Reconnect or a cable re-attach.
+    @Published private(set) var userDisconnected = false
 
     private let deviceIO = DeviceIO()
     private let volume = VolumeSync()
@@ -38,36 +44,58 @@ final class AppState: ObservableObject {
         // First launch: start at login by default (user can turn it off in the menu).
         if !UserDefaults.standard.bool(forKey: "didAutoRegisterLogin") {
             UserDefaults.standard.set(true, forKey: "didAutoRegisterLogin")
-            try? SMAppService.mainApp.register()
+            do {
+                try SMAppService.mainApp.register()
+            } catch {
+                usbLog.error("first-launch login item register failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
         latencyChoice = modePolicy.choice
+        refreshLoginItem()
 
         volume.onChange = { [weak self] v in self?.session?.sendVolume(v) }
         deviceIO.watchDevices { [weak self] in self?.devicesChanged() }
-        deviceIO.onIORunning = { [weak self] on in self?.sendingAudio = on }
+        deviceIO.onIORunning = { [weak self] on in self?.setSendingAudio(on) }   // fallback path only
         volume.refresh()
 
         wifi.onPeer = { [weak self] peer in self?.installWiFi(peer) }
         wifi.start()
 
         usb.onTransport = { [weak self] t, _ in self?.installUSB(t) }
+        usb.onAttached = { [weak self] in self?.clearUserDisconnect() }   // main queue
+        usb.setDriverMissing(!driverInstalled)
         usb.start()
     }
 
     var statusLine: String {
         if !driverInstalled { return "Driver not installed" }
+        if userDisconnected { return "Disconnected" }
         guard let c = connection else { return "Waiting for iPhone…" }
         var s = "Connected to \(c.name) via \(c.kind)"
         if let r = c.rttMs { s += ", RTT \(r) ms" }
         return s
     }
 
+    /// Menu bar symbol. Priority: driver missing, no session, mic in use, connected.
+    var menuIconName: String {
+        if !driverInstalled { return "exclamationmark.triangle" }
+        if connection == nil { return "iphone.slash" }
+        if micNeeded { return "mic.fill" }
+        return "iphone.radiowaves.left.and.right"
+    }
+
     // MARK: - User actions
 
+    /// Ends the session (bye delivered before close) and refuses new ones until `reconnect()` or a cable re-attach.
     func disconnect() {
-        usb.setPaused(true)     // stays paused until the cable is re-attached
+        userDisconnected = true
+        usb.setPaused(true)     // stays paused until Reconnect or the cable is re-attached
         if let s = session { endSession(s, sendBye: true) }
+    }
+
+    func reconnect() {
+        userDisconnected = false
+        usb.setPaused(false)
     }
 
     /// Mode picker. Takes effect at once while a session is active.
@@ -79,11 +107,24 @@ final class AppState: ObservableObject {
 
     func setLaunchAtLogin(_ on: Bool) {
         do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
         } catch {
-            // Registration can fail for unsigned/unbundled builds; the toggle reflects the real state below.
+            usbLog.error("launch at login \(on ? "register" : "unregister") failed: \(error.localizedDescription, privacy: .public)")
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        refreshLoginItem()
+    }
+
+    /// Re-reads the login-item state from SMAppService. The menu calls this when it opens and after a toggle.
+    func refreshLoginItem() {
+        let status = SMAppService.mainApp.status
+        let enabled = status == .enabled
+        if launchAtLogin != enabled { launchAtLogin = enabled }
+        let approval = status == .requiresApproval
+        if loginNeedsApproval != approval { loginNeedsApproval = approval }
     }
 
     // MARK: - Transport wiring (install runs on the transport's thread; state changes go to main)
@@ -124,17 +165,36 @@ final class AppState: ObservableObject {
             return
         }
         guard p.type == .hello else { return }
-        usbLog.info("hello via \(t.kind, privacy: .public), busy: \(self.session != nil)")
-        if session != nil || !driverInstalled {
-            t.send(.bye)           // busy (or no driver): tell the phone and drop this peer
-            t.close()
+        // A hello from a transport that already closed is stale (B5).
+        if let h = t as? HelperTransport, h.isClosed { return }
+        usbLog.info("hello via \(t.kind, privacy: .public), busy: \(self.session != nil), disconnected: \(self.userDisconnected)")
+        guard !userDisconnected, driverInstalled else {
+            refuse(t)
             return
+        }
+        if let s = session {
+            // B2: the same phone came back (same name), or the current session has been silent for 1.5 s.
+            // A USB session is not displaced by a Wi-Fi hello with the same name (USB wins).
+            let sameName = p.helloName != nil && p.helloName == connection?.name
+            let silent = s.secondsSinceReceive > 1.5
+            guard silent || (sameName && s.transport.kind != "USB") else {
+                refuse(t)
+                return
+            }
+            usbLog.info("hello replaces session (silent: \(silent, privacy: .public), sameName: \(sameName, privacy: .public))")
+            endSession(s, sendBye: false)
         }
         startSession(t, remoteName: p.helloName)
     }
 
+    /// Sends `.bye` (bounded wait) and drops the peer.
+    private func refuse(_ t: Transport) {
+        deliverBye(t)
+        t.close()
+    }
+
     private func startUSB(_ t: StreamTransport) {
-        guard driverInstalled else {
+        guard driverInstalled, !userDisconnected else {
             t.close()
             return
         }
@@ -156,23 +216,26 @@ final class AppState: ObservableObject {
         }
         s.onRTT = { [weak self] sess, ms in
             guard let self = self, self.session === sess else { return }
-            self.connection?.rttMs = ms
+            if self.connection?.rttMs != ms { self.connection?.rttMs = ms }
         }
         s.onRemoteName = { [weak self] sess, name in
             guard let self = self, self.session === sess else { return }
-            self.connection?.name = name
+            if self.connection?.name != name { self.connection?.name = name }
+        }
+        s.onSpeakerFlow = { [weak self] sess, on in
+            guard let self = self, self.session === sess else { return }
+            self.setSendingAudio(on)
         }
         let initial = modePolicy.begin()
         guard s.start(profile: initial, micNeeded: modePolicy.micNeeded) else {
-            t.send(.bye)
-            t.close()
+            refuse(t)
             return
         }
         session = s
         usingFallback = s.usesIOProcFallback
         connection = ConnectionInfo(name: remoteName ?? "iPhone", kind: t.kind, rttMs: nil)
         profile = initial
-        micNeeded = modePolicy.micNeeded
+        setMicNeeded(modePolicy.micNeeded)
         deviceIO.setDriverLatency(frames: initial.driverLatencyFrames)
         startModeTimer()
         usbLog.info("session start via \(t.kind, privacy: .public)")
@@ -185,12 +248,26 @@ final class AppState: ObservableObject {
             session = nil
             connection = nil
             profile = nil
-            micNeeded = false
+            setMicNeeded(false)
+            setSendingAudio(false)
             usingFallback = false
             stopModeTimer()
             deviceIO.setDriverLatency(frames: LatencyProfile.call.driverLatencyFrames)
         }
         s.stop(sendBye: sendBye)
+    }
+
+    /// Reconnect or a cable re-attach: new sessions are allowed again (main queue).
+    private func clearUserDisconnect() {
+        if userDisconnected { userDisconnected = false }
+    }
+
+    private func setMicNeeded(_ on: Bool) {
+        if micNeeded != on { micNeeded = on }
+    }
+
+    private func setSendingAudio(_ on: Bool) {
+        if sendingAudio != on { sendingAudio = on }
     }
 
     // MARK: - Mode (Auto latency), main queue
@@ -215,7 +292,7 @@ final class AppState: ObservableObject {
         guard let s = session else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let change = modePolicy.evaluate(inputActive: deviceIO.publicInputActive(), now: now)
-        micNeeded = modePolicy.micNeeded
+        setMicNeeded(modePolicy.micNeeded)
         guard change.any else { return }
         let p = modePolicy.effective
         if change.profile {
@@ -235,11 +312,19 @@ final class AppState: ObservableObject {
     }
 
     private func devicesChanged() {
-        driverInstalled = DeviceIO.internalDeviceID() != nil
+        let internalID = DeviceIO.internalDeviceID()
+        let installed = internalID != nil
+        if driverInstalled != installed { driverInstalled = installed }
+        usb.setDriverMissing(!installed)
         volume.refresh()
         deviceIO.devicesChanged()
-        if !driverInstalled, let s = session {
+        guard let s = session else { return }
+        if !installed {
             endSession(s, sendBye: false)
+        } else if s.captureDevice != internalID {
+            // The driver's internal device was replaced: the session's captured device is gone. The phone reconnects.
+            usbLog.info("internal device changed, ending session")
+            endSession(s, sendBye: true)
         }
     }
 }

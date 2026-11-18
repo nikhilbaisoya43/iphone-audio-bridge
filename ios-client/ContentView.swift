@@ -54,12 +54,16 @@ struct ContentView: View {
 
                 Section("Macs on Wi-Fi") {
                     if browser.macs.isEmpty {
-                        Text("Searching...").foregroundColor(.secondary)
+                        if let f = browser.failure {
+                            Text(f).foregroundColor(.red)
+                        } else {
+                            Text("Searching...").foregroundColor(.secondary)
+                        }
                     }
                     ForEach(browser.macs) { mac in
                         Button(mac.name) { onConnect(mac) }
                     }
-                    if let f = browser.failure {
+                    if !browser.macs.isEmpty, let f = browser.failure {
                         Text(f).foregroundColor(.red)
                     }
                 }

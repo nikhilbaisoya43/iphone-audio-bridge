@@ -37,22 +37,25 @@ final class WiFiTransport {
         }
     }
 
+    /// Runs on `queue`.
     private func accept(_ conn: NWConnection) {
-        let peer = WiFiPeer(conn)
+        let peer = WiFiPeer(conn, queue: queue)
         let id = ObjectIdentifier(peer)
         peers[id] = peer
-        peer.onFinished = { [weak self] in
-            self?.queue.async { self?.peers[id] = nil }
-        }
+        // Runs on the peer's queue, which is this queue.
+        peer.onFinished = { [weak self] in self?.peers[id] = nil }
         onPeer?(peer)                 // handlers are installed here, before any receive starts
-        peer.start(queue: queue)
+        peer.start()
         // A flow that never says hello (or a stale one) is dropped after 15 s of silence.
-        peer.armIdleTimeout(queue: queue, seconds: 15)
+        peer.armIdleTimeout(seconds: 15)
     }
 }
 
 /// One UDP flow from a phone. One datagram = one Packet.
-final class WiFiPeer: Transport {
+/// Threading: `onPacket`, `onClose`, `onFinished`, `idleTimer`, `lastRx` and the receive loop are touched only
+/// on `queue` (the peer's network queue). `close()` hops onto it. `send`, `sendAndWait` and `isClosed`
+/// may be called from any thread.
+final class WiFiPeer: HelperTransport {
     let kind = "Wi-Fi"
     var onPacket: ((Packet) -> Void)?
     var onClose: (() -> Void)?
@@ -60,16 +63,19 @@ final class WiFiPeer: Transport {
     var onFinished: (() -> Void)?
 
     private let conn: NWConnection
-    private var lastRx = DispatchTime.now()
-    private var idleTimer: DispatchSourceTimer?
+    private let queue: DispatchQueue
+    private var lastRx = DispatchTime.now()     // queue
+    private var idleTimer: DispatchSourceTimer? // queue
     private let lock = NSLock()
-    private var closed = false
+    private var closed = false                  // guarded by lock
 
-    init(_ conn: NWConnection) {
+    init(_ conn: NWConnection, queue: DispatchQueue) {
         self.conn = conn
+        self.queue = queue
     }
 
-    func start(queue: DispatchQueue) {
+    /// Runs on `queue`.
+    func start() {
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled: self?.finish()
@@ -80,6 +86,7 @@ final class WiFiPeer: Transport {
         receiveNext()
     }
 
+    /// Runs on `queue`.
     private func receiveNext() {
         conn.receiveMessage { [weak self] data, _, _, error in
             guard let self = self else { return }
@@ -95,7 +102,8 @@ final class WiFiPeer: Transport {
         }
     }
 
-    func armIdleTimeout(queue: DispatchQueue, seconds: Double) {
+    /// Runs on `queue`.
+    func armIdleTimeout(seconds: Double) {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + seconds, repeating: seconds)
         t.setEventHandler { [weak self] in
@@ -107,7 +115,7 @@ final class WiFiPeer: Transport {
         t.resume()
     }
 
-    private var isClosed: Bool {
+    var isClosed: Bool {
         lock.lock(); defer { lock.unlock() }
         return closed
     }
@@ -116,11 +124,22 @@ final class WiFiPeer: Transport {
         conn.send(content: p.encode(), completion: .contentProcessed { _ in })
     }
 
-    func close() {
-        conn.cancel()
-        finish()
+    /// Sends `p` and blocks the caller until NWConnection reports it processed, or `timeout` passes.
+    func sendAndWait(_ p: Packet, timeout: TimeInterval) {
+        let done = DispatchSemaphore(value: 0)
+        conn.send(content: p.encode(), completion: .contentProcessed { _ in done.signal() })
+        _ = done.wait(timeout: .now() + timeout)
     }
 
+    /// Any thread: the cancel and the teardown run on the peer's queue.
+    func close() {
+        queue.async { [self] in
+            conn.cancel()
+            finish()
+        }
+    }
+
+    /// Runs on `queue`.
     private func finish() {
         lock.lock()
         if closed { lock.unlock(); return }

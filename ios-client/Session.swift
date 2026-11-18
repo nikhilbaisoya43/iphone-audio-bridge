@@ -36,6 +36,10 @@ final class Session: ObservableObject {
     private var bufferDepth = 0             // jitter target in frames; a change re-primes the buffer
     private var micFrame = [Float](repeating: 0, count: IAB.frameSamples)
     private let silence = [Float](repeating: 0, count: IAB.frameSamples * IAB.speakerChannels)
+    private var deviceName = ""
+    private var macHeard = false            // any packet from the Mac in this session
+    private var helloRetries = 0            // hello retransmits so far (max 5)
+    private var lastHelloMs: UInt32 = 0
 
     // MARK: - Public (any thread for connect/disconnect; main for setVolume)
 
@@ -96,7 +100,11 @@ final class Session: ObservableObject {
             self.audio.start()
         }
 
-        t.send(.hello(name: UIDevice.current.name))
+        deviceName = UIDevice.current.name
+        macHeard = false
+        helloRetries = 0
+        lastHelloMs = iabNowMs()
+        t.send(.hello(name: deviceName))
         timer = makeSessionTimer(queue: queue) { [weak self] in self?.onTick() }
     }
 
@@ -139,6 +147,7 @@ final class Session: ObservableObject {
     // MARK: - Incoming (queue)
 
     private func handle(_ p: Packet) {
+        macHeard = true
         link.heard(at: iabNowMs())
         switch p.type {
         case .hello:
@@ -173,9 +182,11 @@ final class Session: ObservableObject {
     }
 
     private func applyMode(_ p: Packet) {
-        guard let profile = p.modeProfile, let ms = p.modeBufferMs else { return }
+        guard let profile = p.modeProfile, let rawMs = p.modeBufferMs else { return }
         // Jitter target: frames to hold before playback (20 ms each), and a cap that trims
         // the buffer back to the target if it grows past it.
+        // Clamp first: a bogus or hostile value must not make the jitter target huge (or negative).
+        let ms = min(max(rawMs, 20), 2000)
         let depth = max(2, ms / 20)
         // reset() re-primes at the new target. Changing targetDepth alone does nothing
         // while the buffer is already primed, so the new delay would never take effect.
@@ -200,6 +211,15 @@ final class Session: ObservableObject {
 
     private func onTick() {
         guard let t = transport else { return }
+        let now = iabNowMs()
+
+        // (0) Hello retransmit: UDP can lose the first datagram. Resend once a second until the Mac
+        // sends anything (max 5 retransmits).
+        if !macHeard && helloRetries < 5 && now &- lastHelloMs >= 1000 {
+            helloRetries += 1
+            lastHelloMs = now
+            t.send(.hello(name: deviceName))
+        }
 
         // (a) Mic -> encode -> send, one 20 ms frame per iteration. Only while the Mac wants the mic
         // (micWanted); otherwise captured audio is discarded. micSeq does not advance then, so the Mac
@@ -224,7 +244,6 @@ final class Session: ObservableObject {
         }
 
         // (c) Keepalive and liveness.
-        let now = iabNowMs()
         if let ts = link.pingIfDue(at: now) {
             t.send(.ping(ts: ts))
         }

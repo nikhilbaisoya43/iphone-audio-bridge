@@ -1,6 +1,23 @@
 import CoreAudio
 import Foundation
 
+/// Helper-side transports (WiFiPeer, StreamTransport): a closed-state check and a bounded send,
+/// so `.bye` can be written before the transport is closed.
+protocol HelperTransport: Transport {
+    var isClosed: Bool { get }
+    /// Sends `p` and blocks the caller until it is written, or `timeout` passes. Never blocks on the main queue's work.
+    func sendAndWait(_ p: Packet, timeout: TimeInterval)
+}
+
+/// Sends `.bye` and waits up to 150 ms for it to be written, so the close that follows does not drop it.
+func deliverBye(_ t: Transport) {
+    if let h = t as? HelperTransport {
+        h.sendAndWait(.bye, timeout: 0.15)
+    } else {
+        t.send(.bye)
+    }
+}
+
 /// One active bridge session over a Transport.
 /// start/stop/sendVolume are called from the main queue. Timer, codecs, jitter buffer and seq live on `q`.
 final class Session {
@@ -8,6 +25,8 @@ final class Session {
     var onEnd: ((Session, String) -> Void)?          // main queue; fired once when the remote ends or times out
     var onRTT: ((Session, Int) -> Void)?             // main queue
     var onRemoteName: ((Session, String) -> Void)?   // main queue
+    /// Main queue. True when Mac audio is actually pulled from the driver (pcmo returned frames in the last second).
+    var onSpeakerFlow: ((Session, Bool) -> Void)?
 
     private let deviceIO: DeviceIO
     private let q = DispatchQueue(label: "session.tick", qos: .userInteractive)
@@ -26,6 +45,12 @@ final class Session {
     private var propAudio: PropertyAudio?            // guarded by q
     private var micNeeded = false                    // guarded by q
     private var micPacer = MicPacer()                // guarded by q
+    private var lastPullUptime: TimeInterval = -.infinity   // guarded by q: last pcmo read that returned frames
+    private var flowReported = false                 // guarded by q
+    private let rxLock = NSLock()
+    private var lastRxUptime = ProcessInfo.processInfo.systemUptime   // guarded by rxLock
+    /// The internal device this session captured (AudioObjectID). Main queue.
+    private(set) var captureDevice: AudioObjectID?
     /// True when the driver lacks 'pcmo'/'pcmi' and the old IOProc path runs. Main queue.
     private(set) var usesIOProcFallback = false
     private static var loggedFallback = false        // main queue (start runs there)
@@ -39,10 +64,17 @@ final class Session {
         scratch.deallocate()
     }
 
+    /// Seconds since the transport last delivered any packet to this session. Any thread.
+    var secondsSinceReceive: TimeInterval {
+        rxLock.lock(); defer { rxLock.unlock() }
+        return ProcessInfo.processInfo.systemUptime - lastRxUptime
+    }
+
     /// Sets up codecs and the tick timer, then shows the public device (conn=1) and sends hello and the mode.
     /// Audio moves through PropertyAudio; the old IOProc is used only when the driver lacks the properties.
     func start(profile: LatencyProfile, micNeeded: Bool) -> Bool {
-        let pa = PropertyAudio(internalDevice: DeviceIO.internalDeviceID() ?? AudioObjectID(kAudioObjectUnknown))
+        captureDevice = DeviceIO.internalDeviceID()
+        let pa = PropertyAudio(internalDevice: captureDevice ?? AudioObjectID(kAudioObjectUnknown))
         usesIOProcFallback = pa == nil
         if pa == nil && !Session.loggedFallback {
             Session.loggedFallback = true
@@ -91,14 +123,14 @@ final class Session {
         }
     }
 
-    /// Idempotent. `sendBye` tells the remote before the transport closes.
+    /// Idempotent. `sendBye` tells the remote before the transport closes; the bye is written
+    /// (bounded wait) before close. Nothing else is sent after `stopped` is set, so the wait is race-free.
     func stop(sendBye: Bool) {
         let first: Bool = q.sync { () -> Bool in
             if stopped { return false }
             stopped = true
             timer?.cancel()
             timer = nil
-            if sendBye { transport.send(.bye) }
             jitter.reset()
             encoder = nil
             decoder = nil
@@ -106,6 +138,7 @@ final class Session {
             return true
         }
         guard first else { return }
+        if sendBye { deliverBye(transport) }
         deviceIO.endSession()
         deviceIO.setConn(false)
         deviceIO.speakerRing.clear()
@@ -121,6 +154,9 @@ final class Session {
 
     /// Called from any thread with a packet received on the transport.
     func receive(_ p: Packet) {
+        rxLock.lock()
+        lastRxUptime = ProcessInfo.processInfo.systemUptime
+        rxLock.unlock()
         q.async { [self] in self.process(p) }
     }
 
@@ -154,10 +190,12 @@ final class Session {
     private func tick() {
         guard !stopped else { return }
         let now = iabNowMs()
+        let up = ProcessInfo.processInfo.systemUptime
         // Uplink, property path: drain Mac audio from the driver, only while the public device runs (+ tail).
-        if let pa = propAudio, deviceIO.speakerGate.isOpen(now: ProcessInfo.processInfo.systemUptime) {
-            pa.pullSpeaker(into: deviceIO.speakerRing)
+        if let pa = propAudio, deviceIO.speakerGate.isOpen(now: up), pa.pullSpeaker(into: deviceIO.speakerRing) > 0 {
+            lastPullUptime = up
         }
+        reportSpeakerFlow(now: up)
         sendSpeakerFrames()
         if let pa = propAudio {
             pushMicFrames(to: pa, now: now)
@@ -170,6 +208,14 @@ final class Session {
         if link.isSilent(at: now) {
             report("timeout")
         }
+    }
+
+    /// Reports to the main queue when Mac audio starts or stops flowing (a pull returned frames within 1 s).
+    private func reportSpeakerFlow(now: TimeInterval) {
+        let flowing = now - lastPullUptime < 1.0
+        guard flowing != flowReported else { return }
+        flowReported = flowing
+        onMain { s in s.onSpeakerFlow?(s, flowing) }
     }
 
     /// Uplink: Mac system audio (stereo) -> Opus (or PCM16) -> phone, one frame per loop pass.
