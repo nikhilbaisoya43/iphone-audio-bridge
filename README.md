@@ -29,14 +29,17 @@ Your Mac's built-in mic picks up the room, and Bluetooth headsets add lag and sw
 - **USB or Wi-Fi.**
   - Plug in the cable and it connects automatically (via `usbmuxd`), with no Wi-Fi needed.
   - Without a cable, the Mac is found on the local network (Bonjour) and you connect with one tap.
-- **Opus audio.** Mac → iPhone is 48 kHz stereo at 128 kbps. iPhone → Mac is 48 kHz mono. A jitter buffer covers Wi-Fi hiccups.
-- **HiFi or Call mode.**
-  - HiFi (default) gives full-band stereo.
-  - Call mode switches on the iPhone's own echo cancellation and noise suppression.
-- **Auto mode.** When any app uses the iPhone mic (a call), it switches to low delay (~60 ms). When only playback is running (music or video), it switches to a smooth 500 ms buffer at 256 kbps. In that case the driver reports the delay to macOS so video stays lip-synced. You can override it from the menu bar (Auto / Calls / Music).
+- **Paired and encrypted.** The first connection shows a 6-digit code on both screens; you click Allow on the Mac. After that, every packet is encrypted (X25519 + ChaCha20-Poly1305, CryptoKit) with replay protection.
+- **Opus audio, smooth playout.** 48 kHz stereo Mac → iPhone, 48 kHz mono iPhone → Mac. Adaptive jitter buffer (RFC 3550), clock-drift correction and packet-loss concealment cover Wi-Fi hiccups.
+- **Auto mode.** When an app uses the iPhone mic (a call), it switches to low delay (~60 ms). For playback only (music, video), it uses a 200 ms buffer at 256 kbps and reports the delay to macOS so video stays lip-synced. Override from the menu bar (Auto / Calls / Music).
+- **Mic only when needed.** The iPhone mic turns on only while a Mac app records from it, and off a few seconds later. Both screens show when it is in use. No orange mic dot on the Mac when you only play audio.
+- **Choose your mic and speaker.** When the iPhone connects, the Mac asks (or remembers) whether to use the iPhone or the Mac's own mic and speaker, and restores your defaults when it disconnects.
+- **Now Playing + lock-screen controls.** What the Mac plays (Music, Spotify, or any app/browser tab) shows on the iPhone with artwork, progress, ⏮ ⏯ ⏭ and volume, as a Live Activity on the lock screen. Only buttons that work for that source are shown.
+- **Siri and Shortcuts.** Play/Pause, Next, Previous and Volume as App Shortcuts: Siri, the Action Button, Back Tap or automations.
+- **Volume sync.** Mac volume keys and the iPhone slider stay in step.
+- **Clear permissions.** Every permission explains what it is for and is asked only when needed. A Permissions screen on both devices shows its status.
+- **Battery friendly.** Silent audio isn't sent, timers are relaxed, Bonjour stops while connected.
 - **Keeps playing with the iPhone locked**, using background audio.
-- **Volume keys.** The Mac volume keys control the iPhone output.
-- **Menu bar app** on the Mac, and a one-screen app on the iPhone.
 
 ## How it works
 
@@ -54,25 +57,28 @@ Your Mac's built-in mic picks up the room, and Bluetooth headsets add lag and sw
 
 - **Driver** (`driver/`): an AudioServerPlugIn built with [libASPL](https://github.com/gavv/libASPL). It exposes two devices:
   - the public **iPhone Speaker & Mic**;
-  - a hidden **iPhone Bridge (Internal)**. Two lock-free ring buffers loop audio between the two devices, so the helper app reads and writes plain Core Audio. There is no shared memory, which matters because the driver runs sandboxed.
-- **Mac helper** (`mac-helper/`): a SwiftUI menu bar app. It does Opus encode and decode, and runs a Bonjour UDP listener and a minimal `usbmuxd` client for USB. It also syncs the volume and shows or hides the public device through a custom driver property.
-- **iOS app** (`ios-client/`): SwiftUI, `AVAudioEngine`, and `Network.framework` (`NWBrowser` and a TCP listener for USB).
-- **Shared** (`shared/`): a 12-byte wire protocol, the Opus codec (Apple's built-in, no libopus), the jitter buffer and a real-time-safe ring buffer.
+  - a hidden **iPhone Bridge (Internal)**. Lock-free ring buffers hold the audio; the helper moves it through custom driver properties instead of opening an audio stream, so macOS never shows the mic indicator for playback. There is no shared memory, which matters because the driver runs sandboxed.
+- **Mac helper** (`mac-helper/`): a SwiftUI menu bar app. It does Opus encode and decode, and runs a Bonjour UDP listener and a minimal `usbmuxd` client for USB. It also syncs the volume, picks the mode, reads Now Playing (AppleScript for Music/Spotify, Core Audio process list + Accessibility for other apps) and shows or hides the public device.
+- **iOS app** (`ios-client/`): SwiftUI, `AVAudioEngine`, `Network.framework` (`NWBrowser` and a loopback-only TCP listener for USB), ActivityKit + a WidgetKit extension for the Live Activity, App Intents for Shortcuts.
+- **Shared** (`shared/`): a 12-byte wire protocol with capability bits, the secure link, the Opus codec (Apple's built-in, no libopus), playout (jitter buffer, drift resampler, adaptive delay) and ring buffers.
 
 The full design notes are in [SPEC.md](SPEC.md).
 
 ## Status
 
-Early but working. Tested on an iPhone 12 (iOS 26) with macOS 26 (Apple Silicon), over both USB and Wi-Fi.
+Early but working (v0.9.0). Tested on an iPhone 12 (iOS 26) with macOS 26 (Apple Silicon), over both USB and Wi-Fi.
 
 | | |
 |---|---|
 | Driver loads; device appears and disappears on connect | ✅ |
 | USB auto-connect, Wi-Fi discovery + connect | ✅ |
+| Pairing + encryption | ✅ |
 | Mac audio → iPhone earphones | ✅ |
+| Now Playing on the iPhone (lock screen + app) | ✅ |
 | iPhone mic → Mac | ✅ streaming. Not yet tested in a Zoom or Meet call |
-| Volume keys → iPhone | ⏳ not yet tested |
-| Auto mode (Call ↔ Music switching) | ⏳ new in v0.2.0, not yet tested on device |
+| No orange dot, mic on demand, mic/speaker choice | ⏳ new, not yet tested on device |
+| Live Activity card, browser play/pause, Shortcuts | ⏳ new in v0.9.0, not yet tested on device |
+| Volume sync, Auto mode switching | ⏳ not yet tested on device |
 | Notarized installer / App Store / TestFlight | ⏳ needs a paid Apple Developer account |
 
 ## Install
@@ -89,7 +95,11 @@ The script downloads the latest release, checks it, and installs it with one adm
 - the driver to `/Library/Audio/Plug-Ins/HAL/`;
 - the menu bar app to `/Applications/`.
 
-It then restarts Core Audio and opens the app. Allow the **Microphone** and **Local Network** prompts when they appear.
+It then restarts Core Audio and opens the app. Permissions are asked only when a feature needs them, and each prompt says why. The menu bar panel's **Permissions** section shows them all:
+- **Local Network**: find and connect to the iPhone over Wi-Fi.
+- **Accessibility** (optional): send play/pause/next to browsers and other apps.
+- **Automation** (optional): control Music and Spotify.
+- **Notifications** (optional): ask which mic to use when the iPhone connects.
 
 Options: `... | IAB_VERSION=v0.2.0 bash` installs a specific release. `... | IAB_PKG=/path/to/file.pkg bash` installs a package you already have.
 
@@ -118,12 +128,12 @@ Apple only allows signed apps on an iPhone. There are three ways to get this one
 First run on the iPhone:
 1. Turn on **Settings → Privacy & Security → Developer Mode**.
 2. Trust the developer under **Settings → General → VPN & Device Management**.
-3. Allow **Microphone** and **Local Network** when the app asks.
+3. Allow **Local Network** when the app asks. The **Microphone** is asked the first time a Mac app uses the iPhone mic. Turn on **Live Activities** for the lock-screen controls. The app's **Permissions** screen shows all of them.
 
 ## Use
 
 1. Plug in your wired earphones and open **Audio Bridge** on the iPhone.
-2. **USB:** connect the cable and it connects by itself. **Wi-Fi:** tap your Mac in the list.
+2. **USB:** connect the cable and it connects by itself. **Wi-Fi:** tap your Mac in the list. The first time, check the 6-digit code matches and click **Allow** on the Mac.
 3. On the Mac, choose **iPhone Speaker & Mic** in Control Center → Sound, or in your meeting app.
 4. Lock the phone if you like; audio keeps playing.
 
@@ -136,27 +146,23 @@ Requirements:
 - `brew install cmake xcodegen`;
 - macOS 13+, iOS 16+.
 
+Day to day, use the project script (settings such as your team ID go in an untracked `.dev.env`: `TEAM=…`, `DEVICE=…`):
+
 ```bash
-# Driver
-cmake -S driver -B build/driver -DCMAKE_BUILD_TYPE=Release
-cmake --build build/driver                      # -> build/driver/iPhoneAudio.driver
+tools/dev.sh build            # driver + Mac helper + iOS app
+tools/dev.sh test             # all test harnesses (tests/harness/*)
+tools/dev.sh install-ios      # build and install the app on the connected iPhone
+tools/dev.sh pkg 0.9.0        # build the Mac installer -> build/pkg/
+tools/dev.sh ship 0.9.0       # all of the above, then open the .pkg
+```
 
-# Xcode project (Mac helper + iOS app)
+The manual steps it wraps:
+
+```bash
+cmake -S driver -B build/driver -DCMAKE_BUILD_TYPE=Release && cmake --build build/driver
 xcodegen generate                               # -> iPhoneAudioBridge.xcodeproj
-
-# Mac helper
-xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme MacAudioBridge \
-  -configuration Release -derivedDataPath build/dd build
-
-# iOS app: build and install to a connected iPhone
-xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme iPhoneAudioClient \
-  -destination 'generic/platform=iOS' -derivedDataPath build/dd \
-  DEVELOPMENT_TEAM=<your team id> -allowProvisioningUpdates build
-xcrun devicectl device install app --device <udid> \
-  build/dd/Build/Products/Debug-iphoneos/iPhoneAudioClient.app
-
-# Mac installer
-installer/build_pkg.sh                          # -> build/pkg/iPhoneAudioBridge-1.0.0.pkg
+xcodebuild -project iPhoneAudioBridge.xcodeproj -scheme MacAudioBridge -configuration Release -derivedDataPath build/dd build
+installer/build_pkg.sh                          # -> build/pkg/iPhoneAudioBridge-<version>.pkg
 ```
 
 Installer options are set through environment variables:
@@ -188,7 +194,10 @@ Uninstall: `sudo installer/uninstall.sh`. It asks before it deletes anything.
 - Some office and hotel networks block devices from talking to each other. Use the iPhone's Personal Hotspot or the cable instead.
 
 **Sound is "phone-call" quality**
-- Turn **Call mode** off in the iPhone app. Wired earphones don't need echo cancellation.
+- Turn **Echo & noise cancellation** off in the iPhone app. Wired earphones don't need it.
+
+**Lock-screen buttons don't control the browser**
+- Allow **Accessibility** for MacAudioBridge (menu bar panel → Permissions). Without it only volume is shown.
 
 **iPhone 12 or later without a headphone jack**
 - Lightning or USB-C earphones and the USB cable share one port. Use Wi-Fi, or a splitter/dock.
@@ -201,7 +210,7 @@ log stream --predicate 'process == "coreaudiod" OR process == "Core Audio Driver
 
 ## Limits
 
-- Latency is about 40–60 ms over USB and 60–120 ms over Wi-Fi. That's fine for calls and video, but not for music production.
+- Latency is about 40–60 ms over USB and 60–120 ms over Wi-Fi in Call mode, ~200 ms in Music mode. That's fine for calls and video, but not for music production.
 - One iPhone at a time.
 - iPhone only for now. The wire protocol is simple and open, so an Android client is possible.
 - Bluetooth isn't supported. iOS can't act as a Bluetooth headset for a Mac, and BLE is too slow for two-way audio.
@@ -212,9 +221,10 @@ log stream --predicate 'process == "coreaudiod" OR process == "Core Audio Driver
 driver/        Core Audio HAL plug-in (C++17, libASPL, CMake)
 mac-helper/    macOS menu bar app (Swift, SwiftUI)
 ios-client/    iPhone app (Swift, SwiftUI, AVAudioEngine)
-shared/        Wire protocol, Opus codec, jitter + ring buffers (Swift, both apps)
-installer/     pkgbuild/productbuild scripts, postinstall, uninstall
-tools/         Icon generator
+shared/        Wire protocol, secure link, Opus codec, playout (Swift, both apps)
+installer/     pkgbuild/productbuild scripts, welcome pages, postinstall, uninstall
+tests/         Logic harnesses run by tools/dev.sh test
+tools/         dev.sh, icon generator
 SPEC.md        Design notes
 ```
 
