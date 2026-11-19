@@ -97,6 +97,16 @@ struct ContentView: View {
                     Text("USB: plug the cable in and the Mac connects automatically.")
                         .foregroundColor(.secondary)
                 }
+
+                Section {
+                    NavigationLink {
+                        PermissionsView(browser: browser, session: session)
+                    } label: {
+                        Label("Permissions", systemImage: "hand.raised.fill")
+                    }
+                } footer: {
+                    Text("What each permission is for, and its status.")
+                }
             }
             .navigationTitle("Mac Audio")
             .keepFirstRowBelowNavigationBar()

@@ -33,9 +33,9 @@
 		<string>_iphoneaudio._udp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Finds your Mac on the local Wi-Fi network to stream audio.</string>
+	<string>Audio Bridge uses your Wi-Fi network to find your Mac and stream audio between your iPhone and your Mac. Audio stays on your local network and is encrypted; nothing is sent to the internet.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Sends your iPhone microphone to your Mac as a "iPhone Speaker &amp; Mic" device for calls.</string>
+	<string>Lets Mac apps (calls, meetings, voice notes) use your iPhone as their microphone. The mic turns on only while a Mac app is using the iPhone mic, and turns off as soon as it stops.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>

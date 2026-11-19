@@ -39,6 +39,11 @@ final class AppState: ObservableObject {
     @Published private(set) var nowPlayingActive = false
     /// Accessibility is granted, so media keys can drive apps other than Music and Spotify.
     @Published private(set) var mediaKeysTrusted = NowPlaying.mediaKeysTrusted
+    /// Permission rows in the panel. Re-read when the panel opens (refreshPermissions), never polled.
+    @Published private(set) var notificationStatus: PermissionStatus = .unknown
+    @Published private(set) var musicAutomation: PermissionStatus = .unknown
+    @Published private(set) var spotifyAutomation: PermissionStatus = .unknown
+    @Published private(set) var micStatus: PermissionStatus = .unknown
     /// Stored choice for Mac apps' mic (Ask / iPhone / This Mac). Applies at each session start.
     @Published private(set) var micChoice: MicChoice
     /// Stored choice for playback (iPhone / This Mac).
@@ -160,9 +165,28 @@ final class AppState: ObservableObject {
     /// Re-reads the Accessibility state. The panel calls this when it opens.
     func refreshPermissions() {
         let trusted = NowPlaying.mediaKeysTrusted
-        guard mediaKeysTrusted != trusted else { return }
-        mediaKeysTrusted = trusted
-        nowPlaying.accessibilityChanged()     // window titles start (or stop) for generic audio
+        if mediaKeysTrusted != trusted {
+            mediaKeysTrusted = trusted
+            nowPlaying.accessibilityChanged()     // window titles start (or stop) for generic audio
+        }
+        let mic = MacPermissions.microphone()
+        if micStatus != mic { micStatus = mic }
+        MacPermissions.notifications { [weak self] st in
+            guard let self, self.notificationStatus != st else { return }
+            self.notificationStatus = st
+        }
+        MacPermissions.automation { [weak self] music, spotify in
+            guard let self else { return }
+            if self.musicAutomation != music { self.musicAutomation = music }
+            if self.spotifyAutomation != spotify { self.spotifyAutomation = spotify }
+        }
+    }
+
+    /// Permission buttons in the panel: the system prompt only on tap, then the row is re-read.
+    func requestNotifications() { MacPermissions.requestNotifications { [weak self] in self?.refreshPermissions() } }
+    func requestMicrophone() { MacPermissions.requestMicrophone { [weak self] in self?.refreshPermissions() } }
+    func requestAutomation(_ bundleID: String) {
+        MacPermissions.requestAutomation(bundleID) { [weak self] in self?.refreshPermissions() }
     }
 
     /// Mic for Mac apps / Speaker choices. Saved at once; a running session applies them now.

@@ -38,7 +38,7 @@ struct NowPlayingLiveWidget: Widget {
             } compactTrailing: {
                 Image(systemName: context.state.isPlaying ? "play.fill" : "pause.fill")
             } minimal: {
-                Image(systemName: "music.note")
+                Image(systemName: NowPlayingArtwork.appSymbol)
             }
         }
     }
@@ -88,8 +88,11 @@ struct NowPlayingLockView: View {
     }
 }
 
-/// The Mac's cover (a small JPEG from the app), or the glyph when there is none.
+/// The Mac's cover (a small JPEG from the app), or the app's glyph on its tinted tile when there is none.
 struct NowPlayingArtwork: View {
+    /// The symbol drawn in the app icon (tools/make_icon.swift), so the card is recognisable without artwork.
+    static let appSymbol = "iphone.radiowaves.left.and.right"
+
     let content: NowPlayingContent
     let side: CGFloat
 
@@ -99,8 +102,10 @@ struct NowPlayingArtwork: View {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 ZStack {
-                    Color.secondary.opacity(0.2)
-                    Image(systemName: "music.note").foregroundStyle(.secondary)
+                    Color.accentColor.opacity(0.25)
+                    Image(systemName: Self.appSymbol)
+                        .font(.system(size: side * 0.45))
+                        .foregroundStyle(Color.accentColor)
                 }
             }
         }

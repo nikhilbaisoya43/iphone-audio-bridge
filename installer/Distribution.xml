@@ -2,6 +2,11 @@
 <!-- @VERSION@ is replaced by installer/build_pkg.sh with $VERSION. -->
 <installer-gui-script minSpecVersion="2">
     <title>iPhone Speaker &amp; Mic</title>
+    <!-- installer/resources (passed to productbuild as resources): logo, welcome and conclusion pages. -->
+    <background file="background.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <background-darkAqua file="background.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
     <allowed-os-versions>
         <os-version min="13.0"/>

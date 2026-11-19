@@ -117,10 +117,11 @@ pkgbuild --root "$STAGE/app-root" \
 
 log "Creating product package"
 sed "s|@VERSION@|$VERSION|g" "$ROOT/installer/Distribution.xml" > "$STAGE/Distribution.xml"
-pb_args=(--distribution "$STAGE/Distribution.xml" --package-path "$STAGE/components")
-if [[ -d "$ROOT/installer/resources" ]]; then
-    pb_args+=(--resources "$ROOT/installer/resources")
-fi
+# Distribution.xml names the welcome/conclusion pages and the logo in installer/resources.
+for f in welcome.html conclusion.html background.png; do
+    [[ -f "$ROOT/installer/resources/$f" ]] || die "missing installer/resources/$f"
+done
+pb_args=(--distribution "$STAGE/Distribution.xml" --package-path "$STAGE/components" --resources "$ROOT/installer/resources")
 if [[ -n "$SIGN_INSTALLER" ]]; then
     pb_args+=(--sign "$SIGN_INSTALLER" --timestamp)
 fi

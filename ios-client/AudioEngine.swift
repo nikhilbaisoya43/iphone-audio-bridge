@@ -177,7 +177,7 @@ final class AudioEngine: ObservableObject {
                 ensurePlayback()
             }
         case .denied:
-            lastError = "Microphone is off for Mac Audio (Settings > Mac Audio > Microphone). Playing Mac audio only."
+            lastError = "Microphone is off for Audio Bridge (Settings > Audio Bridge > Microphone). Playing Mac audio only."
             setPending(false)
             ensurePlayback()
         default:

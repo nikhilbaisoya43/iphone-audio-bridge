@@ -13,6 +13,7 @@ struct MenuBarView: View {
     @State private var renameDraft = ""
     @State private var forgetID: Data?
     @State private var rememberMic = false
+    @State private var permissionsShown = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -41,6 +42,10 @@ struct MenuBarView: View {
             Divider()
 
             controlsSection
+
+            Divider()
+
+            permissionsSection
 
             Divider()
 
@@ -96,11 +101,13 @@ struct MenuBarView: View {
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: state.menuIconName)
+                // The app icon's symbol; its colour carries the state (the menu bar icon keeps the state symbols).
+                Image(systemName: "iphone.radiowaves.left.and.right")
                     .font(.system(size: 22))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(statusColor)
                     .frame(width: 28)
+                    .help(statusTitle)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(statusTitle)
                         .font(.headline)
@@ -122,6 +129,14 @@ struct MenuBarView: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// Red: driver missing. Grey: no session. Orange: a Mac app uses the iPhone mic. Green: connected.
+    private var statusColor: Color {
+        if !state.driverInstalled { return .red }
+        if state.userDisconnected || state.connection == nil { return .secondary }
+        if state.micNeeded { return .orange }
+        return .green
     }
 
     private var statusTitle: String {
@@ -319,20 +334,118 @@ struct MenuBarView: View {
                 set: { state.setLaunchAtLogin($0) }
             ))
             .toggleStyle(.switch)
-            if state.nowPlayingActive && !state.mediaKeysTrusted {
-                Text("Window titles and media keys for other apps need Accessibility. Music and Spotify work without it.")
+        }
+    }
+
+    // MARK: - Permissions
+
+    /// Collapsed by default; the header line keeps its height while statuses change. Expanding is the user's click.
+    private var permissionsSection: some View {
+        DisclosureGroup(isExpanded: $permissionsShown) {
+            VStack(alignment: .leading, spacing: 10) {
+                permissionRow(icon: "accessibility", title: "Accessibility",
+                              detail: "Only to send play, pause and next media keys to browsers and other apps, and read their window title. Music and Spotify work without it.",
+                              status: accessibilityStatus, label: state.mediaKeysTrusted ? nil : "Off",
+                              canPrompt: true, request: state.requestMediaKeysAccess,
+                              settings: { MacPermissions.open(.accessibility) })
+                permissionRow(icon: "music.note", title: "Music control",
+                              detail: "Reads the song in Music and sends play, pause, next so your iPhone can control it.",
+                              status: state.musicAutomation, label: automationLabel(state.musicAutomation, app: "Music"),
+                              canPrompt: true, request: { state.requestAutomation(MacPermissions.musicBundleID) },
+                              settings: { MacPermissions.open(.automation) })
+                permissionRow(icon: "music.note.list", title: "Spotify control",
+                              detail: "The same for Spotify.",
+                              status: state.spotifyAutomation, label: automationLabel(state.spotifyAutomation, app: "Spotify"),
+                              canPrompt: true, request: { state.requestAutomation(MacPermissions.spotifyBundleID) },
+                              settings: { MacPermissions.open(.automation) })
+                permissionRow(icon: "bell.badge", title: "Notifications",
+                              detail: "Asks \"Use iPhone mic?\" when an iPhone connects and this panel is closed.",
+                              status: state.notificationStatus, label: nil,
+                              canPrompt: true, request: state.requestNotifications,
+                              settings: { MacPermissions.open(.notifications) })
+                if state.usingFallback {
+                    permissionRow(icon: "mic", title: "Microphone",
+                                  detail: "Only the old driver needs this, to pass the iPhone mic to Mac apps.",
+                                  status: state.micStatus, label: nil,
+                                  canPrompt: true, request: state.requestMicrophone,
+                                  settings: { MacPermissions.open(.microphone) })
+                }
+                if #available(macOS 15, *) {
+                    permissionRow(icon: "wifi", title: "Local Network",
+                                  detail: "Lets your iPhone find this Mac on Wi-Fi. Audio stays on your network, encrypted.",
+                                  status: localNetworkStatus, label: nil, canPrompt: false, request: {},
+                                  settings: { MacPermissions.open(.localNetwork) })
+                }
+                permissionRow(icon: "power", title: "Open at login",
+                              detail: "Starts the bridge when you log in, so the iPhone can connect any time.",
+                              status: loginStatus, label: state.launchAtLogin ? "On" : nil,
+                              canPrompt: false, request: {},
+                              settings: { SMAppService.openSystemSettingsLoginItems() })
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill")
+                    .foregroundStyle(.secondary)
+                Text("Permissions")
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+                Text(PermissionStatus.summary(permissionStatuses))
+                    .font(.caption)
+                    .foregroundStyle(permissionStatuses.contains(where: \.needsAttention) ? Color.orange : Color.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation { permissionsShown.toggle() } }
+        }
+    }
+
+    private var accessibilityStatus: PermissionStatus { state.mediaKeysTrusted ? .granted : .notAsked }
+
+    private var loginStatus: PermissionStatus {
+        if state.launchAtLogin { return .granted }
+        return state.loginNeedsApproval ? .needsApproval : .off
+    }
+
+    private var localNetworkStatus: PermissionStatus {
+        PermissionStatus.localNetwork(blocked: false, reachedPeer: state.connection?.kind == "Wi-Fi")
+    }
+
+    private var permissionStatuses: [PermissionStatus] {
+        var all = [accessibilityStatus, state.musicAutomation, state.spotifyAutomation, state.notificationStatus, loginStatus]
+        if state.usingFallback { all.append(state.micStatus) }
+        return all
+    }
+
+    /// Automation can be checked only while the player runs.
+    private func automationLabel(_ status: PermissionStatus, app: String) -> String? {
+        status == .unknown ? "Open \(app) to check" : nil
+    }
+
+    private func permissionRow(icon: String, title: String, detail: String, status: PermissionStatus, label: String?,
+                               canPrompt: Bool, request: @escaping () -> Void,
+                               settings: @escaping () -> Void) -> some View {
+        let action = status.action(canPrompt: canPrompt)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(title).font(.callout)
+                    Spacer(minLength: 0)
+                    Text(label ?? status.label)
+                        .font(.caption)
+                        .foregroundStyle(status == .granted ? Color.green
+                                         : status.needsAttention ? Color.orange : Color.secondary)
+                }
+                Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Allow Accessibility for media keys") { state.requestMediaKeysAccess() }
-                    .controlSize(.small)
-            }
-            if state.loginNeedsApproval {
-                Text("Approve in System Settings → Login Items")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
-                    .controlSize(.small)
+                if action != .none {
+                    Button(action.title) { action == .request ? request() : settings() }
+                        .controlSize(.small)
+                }
             }
         }
     }

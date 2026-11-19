@@ -10,6 +10,7 @@ sw battery    shared/*.swift mac-helper/ModePolicy.swift
 sw secure     shared/*.swift
 sw nowplaying shared/*.swift mac-helper/HAL.swift mac-helper/NowPlaying.swift mac-helper/WindowTitle.swift $H/nowplaying/usblog_stub.swift
 sw devices mac-helper/DefaultDevicePlan.swift
+sw permissions shared/Permissions.swift
 sw playout    shared/*.swift mac-helper/PropertyAudio.swift mac-helper/HAL.swift
 sw pacing     shared/*.swift mac-helper/PropertyAudio.swift mac-helper/HAL.swift
 sw proptest   shared/*.swift mac-helper/PropertyAudio.swift mac-helper/HAL.swift

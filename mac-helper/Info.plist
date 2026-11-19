@@ -23,15 +23,15 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>MacAudioBridge reads the track playing in Music or Spotify and sends play, pause, next and previous commands, so your iPhone's lock screen can control it.</string>
+	<string>MacAudioBridge reads the song playing in Music or Spotify (title, artist, artwork) and sends play, pause, next and previous to it, so your iPhone can show and control it. Only while an iPhone is connected and the player is open.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_iphoneaudio._udp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>MacAudioBridge finds and connects to your iPhone on the local Wi-Fi network.</string>
+	<string>MacAudioBridge uses your Wi-Fi network so your iPhone can find this Mac and stream audio between them. Audio stays on your local network and is encrypted; nothing is sent to the internet.</string>
 	<!-- Needed only by the old-driver IOProc fallback (DeviceIO). The property path never opens the input. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>MacAudioBridge reads the iPhone microphone through the virtual iPhone Bridge device so Mac apps can use it.</string>
+	<string>Needed only with an older audio driver: MacAudioBridge then reads the iPhone mic audio through the virtual iPhone device so Mac apps can use it. The current driver does not need this.</string>
 </dict>
 </plist>
