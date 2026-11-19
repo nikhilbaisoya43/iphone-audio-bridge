@@ -274,7 +274,7 @@ do {
     let pl = phone(resample: true, adaptiveRange: DelayRange.music.frames, start: 25)
     let r = runPhone(pl, s, durationMs: 60_000, warmMs: 0)
     let hit = r.timeline.first { $0.target <= 10 }?.t ?? 1e9
-    print(String(format: "music (start 500 ms), steady 5 ms: reached range min 10 frames (200 ms) at %.1f s (lowered 1 frame/s after 10 s stable)", hit / 1000))
+    print(String(format: "music (start 500 ms, old default), steady 5 ms: reached range min 10 frames (200 ms) at %.1f s (lowered 1 frame/s after 10 s stable)", hit / 1000))
     check(hit <= 60_000, "(c) music steady: reaches range min (200 ms) (informational timing above)")
 }
 

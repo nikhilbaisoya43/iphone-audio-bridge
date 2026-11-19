@@ -306,5 +306,8 @@ for maxD in [10, 100] {
     check(playedAfterGap >= totalFrames - lostTo - 5, "fix10 maxDepth=\(maxD): post-gap frames keep playing (played \(playedAfterGap) of \(totalFrames - lostTo))")
 }
 
+// Music start buffer lowered to 200 ms (was 500 ms, user saw a stuck 500 ms delay); driver latency follows for lip-sync.
+check(LatencyProfile.music.bufferMs == 200 && LatencyProfile.music.bufferMs / 20 >= 10, "music start buffer 200 ms, inside DelayRange.music")
+check(LatencyProfile.music.driverLatencyFrames == 14_400, "music driver latency 300 ms")
 print(failures == 0 ? "HARNESS RESULT: ALL PASS" : "HARNESS RESULT: \(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)

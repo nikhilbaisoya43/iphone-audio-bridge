@@ -6,9 +6,9 @@ enum LatencyProfile: UInt8 {
     case music = 1    // smooth playback, keeps video in lip-sync
 
     var label: String { self == .call ? "Call" : "Music" }
-    var bufferMs: Int { self == .call ? 60 : 500 }
+    var bufferMs: Int { self == .call ? 60 : 200 }
     var bitRate: Int { self == .call ? 128_000 : 256_000 }
-    var driverLatencyFrames: UInt32 { self == .call ? 4_800 : 28_800 }   // 100 ms / 600 ms at 48 kHz
+    var driverLatencyFrames: UInt32 { self == .call ? 4_800 : 14_400 }   // 100 ms / 300 ms at 48 kHz (lip-sync)
 }
 
 /// Menu choice. Auto follows whether any app reads the public input device.
