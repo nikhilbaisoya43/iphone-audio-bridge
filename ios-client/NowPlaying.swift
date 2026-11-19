@@ -138,8 +138,25 @@ final class NowPlayingCenter {
         let side: CGFloat = 60
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
-        let small = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
-            image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+        // JPEG has no alpha: an app icon (transparent corners, e.g. Brave for browser audio) would turn into a black
+        // square. Images with alpha are drawn aspect-fit on a light tile instead; covers fill the square as before.
+        let alpha: Bool = {
+            switch image.cgImage?.alphaInfo {
+            case .none?, .noneSkipFirst?, .noneSkipLast?: return false
+            default: return image.cgImage != nil
+            }
+        }()
+        let small = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { ctx in
+            if alpha {
+                UIColor(white: 0.94, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+                let inset: CGFloat = 6, box = side - 2 * inset
+                let k = min(box / max(image.size.width, 1), box / max(image.size.height, 1))
+                let w = image.size.width * k, h = image.size.height * k
+                image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
+            } else {
+                image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+            }
         }
         for quality in [0.6, 0.4, 0.25] as [CGFloat] {
             if let d = small.jpegData(compressionQuality: quality), d.count <= NowPlayingContent.maxThumbnailBytes {
