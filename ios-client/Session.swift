@@ -93,6 +93,7 @@ final class Session: ObservableObject {
         volume = v
         audio.gain = v
         localVolumeAt = Date()
+        nowPlayingCenter.setVolume(v)
         queue.async { self.sendVolume(Double(v)) }
     }
 
@@ -134,6 +135,8 @@ final class Session: ObservableObject {
             self.audio.start()
             if nowPlaying {
                 self.nowPlayingCenter.activate { [weak self] cmd in self?.sendMediaCommand(cmd) }
+                // Cleared in teardown, so this strong capture ends with the session.
+                NowPlayingIntentRouter.handler = { action in self.lockScreen(action) }
             }
         }
 
@@ -176,6 +179,7 @@ final class Session: ObservableObject {
             self.kind = nil
             self.rttMs = nil
             self.modeLabel = nil
+            NowPlayingIntentRouter.handler = nil
             self.nowPlayingCenter.deactivate()
             self.nowPlaying = nil
             self.nowPlayingArtwork = nil
@@ -209,6 +213,7 @@ final class Session: ObservableObject {
                     guard Date().timeIntervalSince(self.localVolumeAt) > 0.5 else { return }
                     self.volume = v
                     self.audio.gain = v
+                    self.nowPlayingCenter.setVolume(v)
                 }
             }
         case .ping:
@@ -228,7 +233,8 @@ final class Session: ObservableObject {
             ui {
                 self.nowPlaying = info
                 self.nowPlayingAt = Date()
-                self.nowPlayingCenter.update(info)
+                self.nowPlayingCenter.update(info, macName: self.macName ?? "Mac",
+                                             startDate: self.nowPlayingAt.addingTimeInterval(-info.elapsed))
             }
         case .artworkChunk:
             guard nowPlayingCapable, let c = p.artworkChunkValue else { break }
@@ -237,6 +243,16 @@ final class Session: ObservableObject {
             break   // phone -> Mac only
         case .pairCommit, .pairKey, .pairReveal, .pairResult, .secHello, .secAccept, .secReject, .sealed:
             break   // handshake packets are consumed by PhoneLink before a session exists
+        }
+    }
+
+    /// Main queue. A lock-screen button (Live Activity intent) lands here.
+    private func lockScreen(_ action: NowPlayingAction) {
+        switch action {
+        case .playPause: sendMediaCommand(.toggle)
+        case .next: sendMediaCommand(.next)
+        case .previous: sendMediaCommand(.previous)
+        case .volumeDown, .volumeUp: setVolume(NowPlayingButtons.stepped(volume, up: action == .volumeUp))
         }
     }
 

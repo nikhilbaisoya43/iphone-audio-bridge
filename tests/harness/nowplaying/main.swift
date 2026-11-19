@@ -33,9 +33,10 @@ func wire(_ p: Packet) -> Packet? { Packet.decode(p.encode()) }
 
 func info(_ title: String = "Song", artist: String = "Artist", album: String = "Album",
           state: NowPlayingState = .playing, source: NowPlayingSource = .music,
-          duration: Double = 215.5, elapsed: Double = 12.25, artworkID: UInt32 = 0xABCD_1234) -> NowPlayingInfo {
+          duration: Double = 215.5, elapsed: Double = 12.25, artworkID: UInt32 = 0xABCD_1234,
+          controls: UInt8 = MediaControl.all) -> NowPlayingInfo {
     NowPlayingInfo(state: state, source: source, duration: duration, elapsed: elapsed,
-                   artworkID: artworkID, title: title, artist: artist, album: album)
+                   artworkID: artworkID, title: title, artist: artist, album: album, controls: controls)
 }
 
 // MARK: (A) Codecs: nowPlaying
@@ -321,6 +322,159 @@ do {
           "public-device processes keep their given order among themselves")
     check(AudioProcessPick.ordered([music, webkit], publicUID: "other.device").first == music,
           "the public UID is a parameter: another UID puts the public-device process behind")
+}
+
+// MARK: (F) controls bitmask: codec, old payloads, old decoder
+
+/// The decoder as it was before the trailing controls byte: reads the fields and ignores whatever follows.
+func oldDecodeTitle(_ p: Packet) -> (String, String, String)? {
+    var r = WireReader(p.payload)
+    guard r.u8() != nil, r.u8() != nil, r.f64() != nil, r.f64() != nil, r.u32() != nil,
+          let title = r.str16(), let artist = r.str16(), let album = r.str16() else { return nil }
+    return (title, artist, album)
+}
+
+do {
+    for c: UInt8 in [0, 0x05, 0x10, MediaControl.all] {
+        let i = info("Song", controls: c)
+        check(wire(.nowPlaying(i))?.nowPlayingValue == i, "controls 0x\(String(c, radix: 16)) round-trips through nowPlaying")
+    }
+    let withBits = Packet.nowPlaying(info("Song", controls: 0x05))
+    check(withBits.payload.last == 0x05, "controls is the last byte of the nowPlaying payload")
+    var old = withBits.payload
+    old.removeLast()
+    check(Packet(type: .nowPlaying, payload: old).nowPlayingValue?.controls == MediaControl.all,
+          "payload without the trailing byte (older Mac) decodes as all controls on")
+    check(oldDecodeTitle(withBits)?.0 == "Song" && oldDecodeTitle(withBits)?.2 == "Album",
+          "a decoder from before the change still reads the fields when the controls byte follows")
+    var extra = withBits.payload
+    extra.append(0xEE)
+    check(Packet(type: .nowPlaying, payload: extra).nowPlayingValue?.controls == 0x05,
+          "an extra byte after controls is ignored, the controls value stays")
+    check(Packet(type: .nowPlaying, payload: Packet.nowPlaying(info()).payload.dropLast(3)).nowPlayingValue == nil,
+          "a payload cut inside the album text is still rejected")
+}
+
+// MARK: (F) button visibility (pure)
+
+do {
+    check(NowPlayingButtons.transport(MediaControl.all) == [.previous, .playPause, .next], "all bits: previous, play/pause, next")
+    check(NowPlayingButtons.transport(MediaControl.volume) == [], "volume bit alone shows no transport button")
+    check(NowPlayingButtons.transport(MediaControl.next) == [.next], "next bit alone shows only next")
+    check(NowPlayingButtons.transport(MediaControl.previous | MediaControl.playPause) == [.previous, .playPause],
+          "previous and play/pause bits show exactly those two")
+    check(NowPlayingButtons.volume(MediaControl.volume) == [.volumeDown, .volumeUp], "volume bit shows − and +")
+    check(NowPlayingButtons.volume(MediaControl.all & ~MediaControl.volume) == [], "no volume bit: no volume buttons")
+    check(NowPlayingButtons.showsAccessibilityHint(generic: true, controls: MediaControl.volume), "generic without play/pause: Accessibility hint")
+    check(!NowPlayingButtons.showsAccessibilityHint(generic: true, controls: MediaControl.all), "generic with play/pause: no hint")
+    check(!NowPlayingButtons.showsAccessibilityHint(generic: false, controls: 0), "Music without bits: no hint (not generic audio)")
+    check(NowPlayingButtons.stepped(0.95, up: true) == 1 && NowPlayingButtons.stepped(0.05, up: false) == 0,
+          "volume steps clamp at 0 and 1")
+    check(abs(NowPlayingButtons.stepped(0.5, up: true) - 0.6) < 0.0001 && abs(NowPlayingButtons.stepped(0.5, up: false) - 0.4) < 0.0001,
+          "one volume step is 0.1")
+    check(NowPlayingButtons.stepped(.nan, up: true) == 0, "NaN volume becomes 0")
+}
+
+// MARK: (F) Mac controls per source
+
+do {
+    check(NowPlaying.controls(source: .music, axTrusted: false, volumeAvailable: true) == MediaControl.all,
+          "Music with a settable volume: all five bits")
+    check(NowPlaying.controls(source: .spotify, axTrusted: false, volumeAvailable: false) == (MediaControl.all & ~MediaControl.volume),
+          "Spotify with no settable volume: no volume bit, the rest on")
+    check(NowPlaying.controls(source: .generic, axTrusted: true, volumeAvailable: true)
+          == (MediaControl.playPause | MediaControl.next | MediaControl.previous | MediaControl.volume),
+          "generic with Accessibility: transport and volume, never seek")
+    check(NowPlaying.controls(source: .generic, axTrusted: false, volumeAvailable: true) == MediaControl.volume,
+          "generic without Accessibility: only volume")
+    check(NowPlaying.controls(source: .generic, axTrusted: false, volumeAvailable: false) == 0,
+          "generic without Accessibility and no volume: nothing")
+}
+
+// MARK: (G) Generic (browser) audio: paused entry, routing
+
+do {
+    var g = GenericPlayback<String>()
+    g.audioStarted("Brave")
+    g.paused(now: 100)
+    check(g.playing == nil && g.pausedItem(now: 100) == "Brave", "audio stops: the app stays as paused")
+    check(g.pausedItem(now: 100 + 599) == "Brave", "paused entry kept up to 10 minutes (599 s)")
+    check(g.pausedItem(now: 100 + 601) == nil, "paused entry gone after 10 minutes (601 s)")
+    check(g.holdExpiry == 700, "hold expiry is 10 minutes after the pause")
+    g.expire(now: 701)
+    check(g.item == nil && g.holdExpiry == nil, "expire removes the paused entry")
+
+    // Play after the pause posts the media key again; pausing a paused entry does not.
+    check(NowPlaying.genericRoute(.play, shown: .paused, trusted: true) == .mediaKey(16), "play on a paused entry posts the play/pause key")
+    check(NowPlaying.genericRoute(.toggle, shown: .paused, trusted: true) == .mediaKey(16), "toggle on a paused entry posts the key")
+    check(NowPlaying.genericRoute(.pause, shown: .paused, trusted: true) == .ignored("already paused"), "pause on a paused entry is ignored")
+    check(NowPlaying.genericRoute(.play, shown: .playing, trusted: true) == .ignored("already playing"), "play on playing audio is ignored")
+    check(NowPlaying.genericRoute(.pause, shown: .playing, trusted: true) == .mediaKey(16), "pause on playing audio posts the key")
+    check(NowPlaying.genericRoute(.next, shown: .paused, trusted: true) == .mediaKey(17), "next posts the next-track key")
+    check(NowPlaying.genericRoute(.previous, shown: .playing, trusted: true) == .mediaKey(18), "previous posts the previous-track key")
+    check(NowPlaying.genericRoute(.seek(5), shown: .playing, trusted: true) == .ignored("generic audio has no seek"), "seek is ignored for generic audio")
+    check(NowPlaying.genericRoute(.play, shown: .paused, trusted: false) == .ignored("Accessibility not granted"),
+          "without Accessibility nothing is posted")
+    check(NowPlaying.genericRoute(.toggle, shown: .none, trusted: true) == .ignored("no Mac audio playing or paused"),
+          "nothing playing or paused: nothing is posted")
+
+    // Another source starts: the paused entry is replaced / dropped.
+    var other = GenericPlayback<String>()
+    other.audioStarted("Brave")
+    other.paused(now: 0)
+    other.otherSourceStarted()
+    check(other.item == nil, "Music or Spotify starting drops the paused Mac-audio entry")
+    var replaced = GenericPlayback<String>()
+    replaced.audioStarted("Brave")
+    replaced.paused(now: 0)
+    replaced.audioStarted("Chrome")
+    check(replaced.playing == "Chrome" && replaced.pausedItem(now: 1) == nil, "another app's audio replaces the paused entry")
+
+    // Resume from the same app: playing again, no paused entry.
+    var resumed = GenericPlayback<String>()
+    resumed.audioStarted("Brave")
+    resumed.paused(now: 10)
+    resumed.audioStarted("Brave")
+    check(resumed.playing == "Brave" && resumed.held == nil, "audio flowing again: playing, no paused entry")
+
+    // User pause while audio still flows: paused now; a later audio stop changes nothing.
+    var userPause = GenericPlayback<String>()
+    userPause.audioStarted("Brave")
+    userPause.paused(now: 50)
+    userPause.paused(now: 60)
+    check(userPause.pausedItem(now: 60) == "Brave" && userPause.holdExpiry == 50 + 600,
+          "a second stop does not restart the 10-minute hold")
+
+    // Disconnect clears everything.
+    var gone = GenericPlayback<String>()
+    gone.audioStarted("Brave")
+    gone.paused(now: 0)
+    gone.clear()
+    check(gone.item == nil && gone.holdExpiry == nil, "disconnect clears the paused entry")
+}
+
+// MARK: (H) ActivityKit content state: JSON size, thumbnail budget, text cut
+
+do {
+    var rng = LCG(state: 99)
+    let thumb = Data((0..<NowPlayingContent.maxThumbnailBytes).map { _ in UInt8.random(in: 0...255, using: &rng) })
+    let worst = info(String(repeating: "\u{1}", count: 200), artist: String(repeating: "\"", count: 200),
+                     album: String(repeating: "\\", count: 200), state: .playing, source: .generic,
+                     duration: 0, elapsed: 0)
+    let c = NowPlayingContent.make(worst, startDate: Date(), volume: 1, thumbnail: thumb)
+    check(c.encodedSize <= 4096, "worst-case content state (escaped text, 1500-byte cover) is \(c.encodedSize) bytes (<= 4096)")
+    check(c.subtitle.count <= NowPlayingContent.maxTextChars && c.title.count <= NowPlayingContent.maxTextChars,
+          "title and subtitle are cut to \(NowPlayingContent.maxTextChars) characters")
+    let plain = NowPlayingContent.make(info("A title", artist: "An artist", album: "An album"), startDate: Date(), volume: 0.5, thumbnail: nil)
+    check(plain.encodedSize < 600 && plain.subtitle == "An artist · An album" && plain.durationKnown && plain.volume == 0.5,
+          "a normal track encodes small, with the subtitle joined by a dot")
+    let big = NowPlayingContent.make(info("T"), startDate: Date(), volume: 0, thumbnail: Data(count: NowPlayingContent.maxThumbnailBytes + 1))
+    check(big.thumbnail == nil, "a cover over the budget is dropped (the widget shows the glyph)")
+    let generic = NowPlayingContent.make(info("", artist: "", album: "on OV's Mac", state: .paused, source: .generic, duration: 0, elapsed: 0,
+                                             controls: MediaControl.volume), startDate: Date(), volume: 0.3, thumbnail: nil)
+    check(generic.title == "Unknown title" && generic.subtitle == "on OV's Mac" && generic.generic && !generic.isPlaying && !generic.durationKnown,
+          "empty title reads as Unknown title; generic audio has no duration and is not playing")
+    check(NowPlayingContent.make(info(), startDate: Date(), volume: .nan, thumbnail: nil).volume == 0, "NaN volume is stored as 0")
 }
 
 print("HARNESS RESULT: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED") (\(passes) passed)")

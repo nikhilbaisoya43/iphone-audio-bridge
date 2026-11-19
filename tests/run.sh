@@ -8,7 +8,7 @@ sw() { local name=$1; shift; xcrun swiftc -O "$H/$name/main.swift" "$@" -o "$B/$
 run() { out=$("$B/$1" 2>&1); last=$(echo "$out" | grep -E "ALL PASS|FAIL" | tail -1); echo "== $1: ${last:-$(echo "$out" | tail -1)}"; echo "$out" | grep -q "ALL PASS" || fail=1; }
 sw battery    shared/*.swift mac-helper/ModePolicy.swift
 sw secure     shared/*.swift
-sw nowplaying shared/*.swift mac-helper/HAL.swift mac-helper/NowPlaying.swift mac-helper/WindowTitle.swift
+sw nowplaying shared/*.swift mac-helper/HAL.swift mac-helper/NowPlaying.swift mac-helper/WindowTitle.swift $H/nowplaying/usblog_stub.swift
 sw devices mac-helper/DefaultDevicePlan.swift
 sw playout    shared/*.swift mac-helper/PropertyAudio.swift mac-helper/HAL.swift
 sw pacing     shared/*.swift mac-helper/PropertyAudio.swift mac-helper/HAL.swift

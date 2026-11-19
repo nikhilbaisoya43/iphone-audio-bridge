@@ -93,6 +93,7 @@ final class AppState: ObservableObject {
 
         volume.onChange = { [weak self] v in self?.session?.sendVolume(v) }
         deviceIO.watchDevices { [weak self] in self?.devicesChanged() }
+        nowPlaying.volumeAvailable = { [weak self] in self?.volume.isSettable ?? false }
         deviceIO.onIORunning = { [weak self] on in self?.setSendingAudio(on) }   // fallback path only
         volume.refresh()
 
@@ -391,6 +392,7 @@ final class AppState: ObservableObject {
         }
         s.onMediaCommand = { [weak self] sess, p in
             guard let self = self, self.session === sess, let cmd = p.mediaCommandValue else { return }
+            usbLog.info("mediaCommand received: \(String(describing: cmd), privacy: .public)")
             if case .setVolume(let level) = cmd {
                 self.volume.set(Float(level))
             } else {

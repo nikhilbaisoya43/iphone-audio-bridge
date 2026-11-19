@@ -118,6 +118,7 @@ public struct Packet: Equatable {
 //   u8 state (0 stopped, 1 playing, 2 paused) | u8 source (0 generic, 1 Music, 2 Spotify)
 //   | f64 duration (s, 0 = unknown) | f64 elapsed (s, at send time) | u32 artworkID (0 = none)
 //   | u16 len + title | u16 len + artist | u16 len + album        (UTF-8, each cut to 200 bytes)
+//   | u8 controls (trailing, optional: see MediaControl). Missing = all on (older Macs). Older phones ignore it.
 // artworkChunk (17), Mac -> phone:
 //   u32 artworkID | u16 index | u16 count | bytes (1...900 per chunk; JPEG, max 300x300, quality 0.7)
 // mediaCommand (18), phone -> Mac:
@@ -134,6 +135,18 @@ public enum NowPlayingSource: UInt8, Equatable {
     case generic = 0, music = 1, spotify = 2
 }
 
+/// Bits of the trailing `controls` byte of nowPlaying: which buttons the Mac can act on right now.
+/// Generic audio loses playPause/next/previous while Accessibility is not granted, and nobody can seek it.
+public enum MediaControl {
+    public static let playPause: UInt8 = 1 << 0
+    public static let next: UInt8 = 1 << 1
+    public static let previous: UInt8 = 1 << 2
+    public static let seek: UInt8 = 1 << 3
+    public static let volume: UInt8 = 1 << 4
+    /// Everything: what an older Mac (no trailing byte) is treated as.
+    public static let all: UInt8 = 0x1F
+}
+
 public struct NowPlayingInfo: Equatable {
     public var state: NowPlayingState
     public var source: NowPlayingSource
@@ -143,11 +156,13 @@ public struct NowPlayingInfo: Equatable {
     public var title: String
     public var artist: String
     public var album: String
+    public var controls: UInt8
 
     public init(state: NowPlayingState, source: NowPlayingSource, duration: Double, elapsed: Double,
-                artworkID: UInt32, title: String, artist: String, album: String) {
+                artworkID: UInt32, title: String, artist: String, album: String, controls: UInt8 = MediaControl.all) {
         self.state = state; self.source = source; self.duration = duration; self.elapsed = elapsed
         self.artworkID = artworkID; self.title = title; self.artist = artist; self.album = album
+        self.controls = controls
     }
 }
 
@@ -232,6 +247,7 @@ extension Packet {
             d.appendBE(UInt16(t.count))
             d.append(t)
         }
+        d.append(info.controls)
         return Packet(type: .nowPlaying, payload: d)
     }
 
@@ -245,8 +261,10 @@ extension Packet {
               let title = r.str16(), let artist = r.str16(), let album = r.str16()
         else { return nil }
         guard duration.isFinite, elapsed.isFinite, duration >= 0, elapsed >= 0 else { return nil }
+        // Trailing byte added in v2.1 of this feature. Missing (older Mac) or extra bytes are ignored.
+        let controls = r.u8() ?? MediaControl.all
         return NowPlayingInfo(state: state, source: source, duration: duration, elapsed: elapsed,
-                              artworkID: artworkID, title: title, artist: artist, album: album)
+                              artworkID: artworkID, title: title, artist: artist, album: album, controls: controls)
     }
 
     public static func artworkChunk(_ c: ArtworkChunk) -> Packet {

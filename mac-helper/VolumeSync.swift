@@ -51,6 +51,17 @@ final class VolumeSync {
         emit()
     }
 
+    /// True when our volume writes would take effect (main element, or channel 1 / 2 when that is what exists).
+    var isSettable: Bool {
+        guard let dev = device else { return false }
+        let main = HAL.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput,
+                               element: kAudioObjectPropertyElementMain)
+        if HAL.isSettable(dev, main) { return true }
+        return [AudioObjectPropertyElement(1), AudioObjectPropertyElement(2)].contains {
+            HAL.isSettable(dev, HAL.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: $0))
+        }
+    }
+
     private func emit() {
         guard let dev = device, let v = HAL.value(dev, address, initial: Float32(0)) else { return }
         onChange?(v)

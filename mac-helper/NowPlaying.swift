@@ -79,7 +79,12 @@ final class NowPlaying {
     private var coverKey: String?      // track whose cover was requested (or fetched)
     private var cover: Cover?
     private var coverSent: UInt32 = 0
-    private var generic: Generic?                       // set while Mac audio flows to the phone
+    /// Mac audio: playing while it flows; kept as paused for 10 min after it stops or the user pauses it.
+    private var playback = GenericPlayback<Generic>()
+    private var holdExpiry: DispatchWorkItem?
+    /// Set by AppState: whether the public device's output volume is settable (the volume bit of `controls`).
+    var volumeAvailable: () -> Bool = { false }
+    private var axNoticeLogged = false
     private var processListBlock: AudioObjectPropertyListenerBlock?
     private var heartbeat: DispatchSourceTimer?
     private let scripts = DispatchQueue(label: "nowplaying.applescript")
@@ -98,7 +103,8 @@ final class NowPlaying {
         isActive = true
         self.send = send
         self.sendingAudio = sendingAudio
-        generic = nil
+        playback.clear()
+        axNoticeLogged = false
         players = [:]
         sentKey = nil
         coverKey = nil
@@ -129,6 +135,8 @@ final class NowPlaying {
         heartbeat?.cancel()
         heartbeat = nil
         leaveGeneric()
+        playback.clear()           // a disconnect ends the paused entry too
+        scheduleHoldExpiry()       // nothing held now: cancels the expiry timer
         players = [:]
         sentKey = nil
         coverKey = nil
@@ -170,6 +178,10 @@ final class NowPlaying {
         let player = Player(source: source, state: st, title: title, artist: artist, album: album,
                             duration: max(0, durationSeconds), position: pos, at: now)
         players[source] = player
+        if st == .playing {
+            playback.otherSourceStarted()
+            scheduleHoldExpiry()
+        }
         // A position far from where the same track was (a seek) is sent at once, not on the 15 s beat.
         var seeked = false
         if let o = old, o.key == player.key, abs(o.elapsed(now: now) - player.elapsed(now: now)) > 1.5 {
@@ -206,28 +218,37 @@ final class NowPlaying {
 
     // MARK: - What the phone sees
 
-    /// Music or Spotify playing > Mac audio flowing > Music or Spotify paused > stopped.
+    /// Music or Spotify playing > Mac audio playing > Music or Spotify paused > Mac audio paused > stopped.
     private func resolve(now: TimeInterval) -> (info: NowPlayingInfo, player: Player?) {
         let playing = players.values.filter { $0.state == .playing }.max { $0.at < $1.at }
         if let p = playing { return (info(for: p, now: now), p) }
-        if sendingAudio {
-            let g = generic ?? Generic.fallback
-            let t = g.texts
-            return (NowPlayingInfo(state: .playing, source: .generic, duration: 0, elapsed: 0,
-                                   artworkID: g.cover?.id ?? 0, title: t.title, artist: t.artist, album: t.album), nil)
-        }
+        if let g = playback.playing { return (genericInfo(g, state: .playing), nil) }
         if let p = players.values.filter({ $0.state == .paused }).max(by: { $0.at < $1.at }) {
             return (info(for: p, now: now), p)
         }
+        if let g = playback.pausedItem(now: now) { return (genericInfo(g, state: .paused), nil) }
         return (NowPlayingInfo(state: .stopped, source: .generic, duration: 0, elapsed: 0, artworkID: 0,
-                               title: "", artist: "", album: ""), nil)
+                               title: "", artist: "", album: "",
+                               controls: NowPlaying.controls(source: .generic, axTrusted: false,
+                                                             volumeAvailable: volumeAvailable())), nil)
     }
 
     private func info(for p: Player, now: TimeInterval) -> NowPlayingInfo {
         var artworkID: UInt32 = 0
         if let c = cover, c.key == p.key { artworkID = c.id }
         return NowPlayingInfo(state: p.state, source: p.source, duration: p.duration, elapsed: p.elapsed(now: now),
-                              artworkID: artworkID, title: p.title, artist: p.artist, album: p.album)
+                              artworkID: artworkID, title: p.title, artist: p.artist, album: p.album,
+                              controls: NowPlaying.controls(source: p.source, axTrusted: NowPlaying.mediaKeysTrusted,
+                                                            volumeAvailable: volumeAvailable()))
+    }
+
+    /// Mac audio, or its paused entry, as the phone shows it.
+    private func genericInfo(_ g: Generic, state: NowPlayingState) -> NowPlayingInfo {
+        let t = g.texts
+        return NowPlayingInfo(state: state, source: .generic, duration: 0, elapsed: 0,
+                              artworkID: g.cover?.id ?? 0, title: t.title, artist: t.artist, album: t.album,
+                              controls: NowPlaying.controls(source: .generic, axTrusted: NowPlaying.mediaKeysTrusted,
+                                                            volumeAvailable: volumeAvailable()))
     }
 
     /// Sends the current state when something visible changed (or `force`). Starts the 15 s beat while playing.
@@ -243,7 +264,7 @@ final class NowPlaying {
         } else if player == nil {
             coverKey = nil     // a track played again later gets its cover fetched again
         }
-        let key = "\(info.state.rawValue)|\(info.source.rawValue)|\(info.title)|\(info.artist)|\(info.album)|\(info.duration)|\(info.artworkID)"
+        let key = "\(info.state.rawValue)|\(info.source.rawValue)|\(info.title)|\(info.artist)|\(info.album)|\(info.duration)|\(info.artworkID)|\(info.controls)"
         if force || key != sentKey {
             sentKey = key
             emit(.nowPlaying(info))
@@ -257,7 +278,7 @@ final class NowPlaying {
 
     /// The cover that `info` refers to: the app icon for generic audio, otherwise the current track's cover.
     private func coverFor(_ info: NowPlayingInfo) -> Cover? {
-        let c = info.source == .generic ? generic?.cover : cover
+        let c = info.source == .generic ? playback.item?.cover : cover
         return c?.id == info.artworkID ? c : nil
     }
 
@@ -273,6 +294,25 @@ final class NowPlaying {
             t.cancel()
             heartbeat = nil
         }
+    }
+
+    private func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// One timer for the paused entry's end (no polling). Cancelled when nothing is held any more.
+    private func scheduleHoldExpiry() {
+        holdExpiry?.cancel()
+        holdExpiry = nil
+        guard let at = playback.holdExpiry else { return }
+        let work = DispatchWorkItem { [weak self] in self?.holdExpired() }
+        holdExpiry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, at - uptime()), execute: work)
+    }
+
+    private func holdExpired() {
+        holdExpiry = nil
+        guard isActive else { return }
+        playback.expire(now: uptime())
+        refresh()
     }
 
     private func emit(_ p: Packet) {
@@ -319,12 +359,18 @@ final class NowPlaying {
     private func enterGeneric() {
         loadGeneric()
         installProcessListListener()
+        if !NowPlaying.mediaKeysTrusted && !axNoticeLogged {
+            axNoticeLogged = true
+            usbLog.info("generic audio: Accessibility not granted, so play/pause/next/previous are off on the phone")
+        }
     }
 
+    /// Mac audio stopped (or the session ended). The item stays as paused for `GenericPlayback.holdSeconds`.
     private func leaveGeneric() {
         removeProcessListListener()
         windowTitles.stop()
-        generic = nil
+        playback.paused(now: uptime())
+        scheduleHoldExpiry()
     }
 
     /// Core Audio reads and one icon render. Runs on a change of the Mac audio episode only, never on a timer.
@@ -339,25 +385,29 @@ final class NowPlaying {
                 guard let url = NowPlaying.appURL(for: c) else { continue }
                 let pid = NowPlaying.mainPID(of: url)
                 let observed = pid > 0 && WindowTitleWatcher.trusted
-                if generic?.key == url.path {
-                    // Same app: keep the cover, but follow a restarted process.
-                    generic?.pid = pid
-                    generic?.observed = observed
+                if var same = playback.item, same.key == url.path {
+                    // Same app as before (playing or paused): keep its cover, follow a restarted process.
+                    same.pid = pid
+                    same.observed = observed
+                    playback.audioStarted(same)
                     watchWindowTitle(pid: observed ? pid : 0)
                     return
                 }
-                generic = Generic(key: url.path, appName: NowPlaying.displayName(url), pid: pid, macName: macName,
-                                  observed: observed, windowTitle: nil,
-                                  cover: makeCover(key: url.path, NowPlaying.iconJPEG(url)))
+                playback.audioStarted(Generic(key: url.path, appName: NowPlaying.displayName(url), pid: pid,
+                                              macName: macName, observed: observed, windowTitle: nil,
+                                              cover: makeCover(key: url.path, NowPlaying.iconJPEG(url))))
                 watchWindowTitle(pid: observed ? pid : 0)
                 return
             }
         }
         // Older macOS, or no app found: the plain title with the Audio Bridge icon.
         watchWindowTitle(pid: 0)
-        if generic?.key == "" { return }
-        generic = Generic(key: "", appName: "", pid: 0, macName: macName, observed: false, windowTitle: nil,
-                          cover: makeCover(key: "", NowPlaying.iconJPEG(Bundle.main.bundleURL)))
+        if let same = playback.item, same.key == "" {
+            playback.audioStarted(same)
+            return
+        }
+        playback.audioStarted(Generic(key: "", appName: "", pid: 0, macName: macName, observed: false,
+                                      windowTitle: nil, cover: makeCover(key: "", NowPlaying.iconJPEG(Bundle.main.bundleURL))))
     }
 
     /// pid 0 stops the watch. Otherwise the watcher follows that app's focused window.
@@ -367,12 +417,12 @@ final class NowPlaying {
 
     /// Main queue. The debounced focused-window title (raw), cleaned of the browser's app-name suffix.
     private func windowTitleChanged(_ raw: String?) {
-        guard isActive, var g = generic, g.observed else { return }
+        guard isActive, var g = playback.playing, g.observed else { return }
         let names = [g.appName, g.appName.replacingOccurrences(of: " Browser", with: "")]
         let cleaned = WindowTitleText.clean(raw, appNames: names)
         guard g.windowTitle != cleaned else { return }
         g.windowTitle = cleaned
-        generic = g
+        playback.audioStarted(g)
         refresh()
     }
 
@@ -494,33 +544,56 @@ final class NowPlaying {
 
     // MARK: - Commands from the phone (main queue)
 
-    /// Permission changed (Accessibility). Re-reads the generic app so window titles start or stop.
+    /// Accessibility granted or revoked: window titles and the generic controls change, so re-read and resend.
     func accessibilityChanged() {
-        guard isActive, sendingAudio else { return }
-        processListChanged()
+        guard isActive else { return }
+        usbLog.info("accessibility \(NowPlaying.mediaKeysTrusted ? "granted" : "not granted", privacy: .public)")
+        if sendingAudio { loadGeneric() }
+        refresh(force: true)
     }
 
+    /// One command from the phone (setVolume never gets here: AppState sends it to VolumeSync). Main queue.
+    /// Music and Spotify go to AppleScript. Generic audio goes to a media key, or is ignored with the reason logged.
     func handle(_ cmd: MediaCommand) {
         guard isActive else { return }
         switch cmd {
         case .requestArtwork(let id):
-            if let c = [cover, generic?.cover].compactMap({ $0 }).first(where: { $0.id == id }) {
+            if let c = [cover, playback.item?.cover].compactMap({ $0 }).first(where: { $0.id == id }) {
                 coverSent = c.id
                 sendCover(c)
+                usbLog.info("path cover: resent artwork \(id, privacy: .public)")
+            } else {
+                usbLog.info("ignored requestArtwork \(id, privacy: .public): no cover with that id")
             }
         case .setVolume:
-            return      // the Mac's output volume is handled by AppState (VolumeSync), not here
+            return
         case .toggle, .play, .pause, .next, .previous, .seek:
-            let (info, _) = resolve(now: ProcessInfo.processInfo.systemUptime)
+            let (info, _) = resolve(now: uptime())
+            let src = "\(info.source)", st = "\(info.state)"
+            usbLog.info("playback \(String(describing: cmd), privacy: .public) (source \(src, privacy: .public), state \(st, privacy: .public))")
             if info.source == .music || info.source == .spotify {
                 let app = info.source == .music ? "Music" : "Spotify"
-                guard let action = NowPlaying.action(for: cmd) else { return }
+                guard let action = NowPlaying.action(for: cmd) else {
+                    usbLog.info("ignored: no AppleScript for this command")
+                    return
+                }
+                usbLog.info("path applescript \(app, privacy: .public) \(action, privacy: .public)")
                 scripts.async { _ = NowPlaying.run(NowPlaying.commandScript(app: app, action: action)) }
-            } else if case .seek = cmd {
-                return      // generic audio has no seek
-            } else {
-                guard NowPlaying.mediaKeysTrusted else { return }
-                NowPlaying.postMediaKey(NowPlaying.mediaKeyCode(for: cmd))
+                return
+            }
+            let shown: GenericShown = info.state == .playing ? .playing : (info.state == .paused ? .paused : .none)
+            switch NowPlaying.genericRoute(cmd, shown: shown, trusted: NowPlaying.mediaKeysTrusted) {
+            case .ignored(let why):
+                usbLog.info("ignored: \(why, privacy: .public)")
+            case .mediaKey(let key):
+                usbLog.info("path mediakey \(key, privacy: .public)")
+                NowPlaying.postMediaKey(key)
+                if shown == .playing, cmd == .pause || cmd == .toggle {
+                    // The key pauses the audio: show paused now, and keep the entry for play.
+                    playback.paused(now: uptime())
+                    scheduleHoldExpiry()
+                    refresh()
+                }
             }
         }
     }
@@ -529,18 +602,39 @@ final class NowPlaying {
 
     static var mediaKeysTrusted: Bool { AXIsProcessTrusted() }
 
+    /// The `controls` bitmask for a source. Music and Spotify: everything but volume. Generic audio: transport only
+    /// while Accessibility is granted (it needs the media keys), never seek. Volume whenever the device's volume is settable.
+    static func controls(source: NowPlayingSource, axTrusted: Bool, volumeAvailable: Bool) -> UInt8 {
+        var c: UInt8 = 0
+        switch source {
+        case .music, .spotify: c = MediaControl.all & ~MediaControl.volume
+        case .generic: c = axTrusted ? (MediaControl.playPause | MediaControl.next | MediaControl.previous) : 0
+        }
+        if volumeAvailable { c |= MediaControl.volume }
+        return c
+    }
+
+    /// What a playback command does for generic audio. Pure (the harness tests it).
+    static func genericRoute(_ cmd: MediaCommand, shown: GenericShown, trusted: Bool) -> GenericRoute {
+        switch cmd {
+        case .seek: return .ignored("generic audio has no seek")
+        case .requestArtwork, .setVolume: return .ignored("not a playback command")
+        case .toggle, .play, .pause, .next, .previous: break
+        }
+        if shown == .none { return .ignored("no Mac audio playing or paused") }
+        if !trusted { return .ignored("Accessibility not granted") }
+        switch cmd {
+        case .play where shown == .playing: return .ignored("already playing")
+        case .pause where shown == .paused: return .ignored("already paused")
+        case .next: return .mediaKey(17)
+        case .previous: return .mediaKey(18)
+        default: return .mediaKey(16)      // play/pause key: toggles the audio
+        }
+    }
+
     /// Shows the system prompt that sends the user to Privacy & Security → Accessibility.
     static func requestMediaKeysAccess() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    }
-
-    // NX_KEYTYPE_PLAY = 16, NX_KEYTYPE_NEXT = 17, NX_KEYTYPE_PREVIOUS = 18.
-    private static func mediaKeyCode(for cmd: MediaCommand) -> Int {
-        switch cmd {
-        case .next: return 17
-        case .previous: return 18
-        default: return 16      // play, pause and toggle all use the play/pause key
-        }
     }
 
     /// Key down and key up as system-defined events (subtype 8), posted at the HID level.
@@ -685,4 +779,63 @@ enum AudioProcesses {
         guard AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &ids) == noErr else { return [] }
         return ids
     }
+}
+
+/// Mac audio as the phone sees it: playing while it flows, and paused (same app, kept for play) for `holdSeconds`
+/// after it stops or the user pauses it. Replaced by another source; cleared on disconnect. Pure: the harness tests it.
+struct GenericPlayback<Item> {
+    static var holdSeconds: Double { 600 }
+
+    private(set) var playing: Item?
+    private(set) var held: Item?
+    private var heldAt: TimeInterval = 0
+
+    /// The playing item, else the held one (even past its hold: `expire` removes that).
+    var item: Item? { playing ?? held }
+
+    /// Mac audio started, or changed app: this item plays, and no paused entry remains.
+    mutating func audioStarted(_ item: Item) {
+        playing = item
+        held = nil
+    }
+
+    /// Audio stopped, or the user paused it: the playing item is kept as paused from `now`.
+    mutating func paused(now: TimeInterval) {
+        guard let p = playing else { return }
+        playing = nil
+        held = p
+        heldAt = now
+    }
+
+    /// Music or Spotify started playing: the paused Mac-audio entry gives way.
+    mutating func otherSourceStarted() { held = nil }
+
+    /// Disconnect: nothing kept.
+    mutating func clear() {
+        playing = nil
+        held = nil
+    }
+
+    /// Removes the paused entry once its hold has run out.
+    mutating func expire(now: TimeInterval) {
+        if held != nil, now - heldAt >= Self.holdSeconds { held = nil }
+    }
+
+    /// When the paused entry runs out (nil when nothing is held).
+    var holdExpiry: TimeInterval? { held == nil ? nil : heldAt + Self.holdSeconds }
+
+    /// The paused item while its hold lasts.
+    func pausedItem(now: TimeInterval) -> Item? {
+        guard let h = held, now - heldAt < Self.holdSeconds else { return nil }
+        return h
+    }
+}
+
+/// What the phone currently shows for Mac audio.
+enum GenericShown: Equatable { case playing, paused, none }
+
+/// What a playback command does for generic audio: a media key, or nothing (the reason is logged).
+enum GenericRoute: Equatable {
+    case mediaKey(Int)
+    case ignored(String)
 }

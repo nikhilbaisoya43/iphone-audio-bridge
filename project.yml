@@ -45,10 +45,36 @@ targets:
         includes: ["*.swift"]
       - path: ios-client
         includes: ["*.swift"]
+        excludes: ["Widget/**"]
+      - path: ios-client/Shared
+        includes: ["*.swift"]
       - path: ios-client/Assets.xcassets
+    dependencies:
+      # Embedded in the app as a PlugIn (the Live Activity card).
+      - target: AudioBridgeWidgets
     settings:
       base:
         PRODUCT_NAME: iPhoneAudioClient
         PRODUCT_BUNDLE_IDENTIFIER: com.hasslefree.iphoneaudio.client
         INFOPLIST_FILE: ios-client/Info.plist
         TARGETED_DEVICE_FAMILY: "1"
+
+  AudioBridgeWidgets:
+    # WidgetKit extension: the Live Activity views. Shares the activity's attributes and intents with the app.
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.2"
+    sources:
+      - path: shared/Protocol.swift
+      - path: shared/NowPlayingContent.swift
+      - path: ios-client/Shared
+        includes: ["*.swift"]
+      - path: ios-client/Widget
+        includes: ["*.swift"]
+    settings:
+      base:
+        PRODUCT_NAME: AudioBridgeWidgets
+        PRODUCT_BUNDLE_IDENTIFIER: com.hasslefree.iphoneaudio.client.widgets
+        INFOPLIST_FILE: ios-client/Widget/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES

@@ -36,6 +36,10 @@
 	<string>Finds your Mac on the local Wi-Fi network to stream audio.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Sends your iPhone microphone to your Mac as a "iPhone Speaker &amp; Mic" device for calls.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

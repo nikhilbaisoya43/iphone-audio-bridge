@@ -13,8 +13,16 @@ final class NowPlayingCenter {
     private var onCommand: ((MediaCommand) -> Void)?
     private var current: NowPlayingInfo?
     private var artwork: MPMediaItemArtwork?
+    private var artworkImage: UIImage?
+    private var thumbnail: Data?             // the cover, small, for the Live Activity
+    private var volume: Float = 1
+    private var macName = "Mac"
+    private var startDate = Date()
+    /// Lock-screen card (a NowPlayingLiveActivity on iOS 16.2+; nil on older systems).
+    private let live: Any?
 
     init() {
+        if #available(iOS 16.2, *) { live = NowPlayingLiveActivity() } else { live = nil }
         add(remote.togglePlayPauseCommand) { _ in MediaCommand.toggle }
         add(remote.playCommand) { _ in MediaCommand.play }
         add(remote.pauseCommand) { _ in MediaCommand.pause }
@@ -27,6 +35,7 @@ final class NowPlayingCenter {
     }
 
     /// Targets are added once, in init. Here they are only enabled, and they forward to `onCommand` while set.
+    /// These stay registered while the Live Activity shows the card: headphone and remote buttons keep working.
     private func add(_ command: MPRemoteCommand, _ make: @escaping (MPRemoteCommandEvent) -> MediaCommand?) {
         command.addTarget { [weak self] event in
             guard let self = self, let cmd = make(event), let send = self.onCommand else { return .commandFailed }
@@ -51,26 +60,63 @@ final class NowPlayingCenter {
         setCommandsEnabled(false)
         current = nil
         artwork = nil
+        artworkImage = nil
+        thumbnail = nil
         info.nowPlayingInfo = nil
         info.playbackState = .stopped
+        pushLive()
     }
 
-    func update(_ i: NowPlayingInfo) {
+    /// Mac media changed. `startDate` is the playback start on this phone's clock (elapsed time counts from it).
+    func update(_ i: NowPlayingInfo, macName: String, startDate: Date) {
         current = i
+        self.macName = macName
+        self.startDate = startDate
         publish()
     }
 
     func setArtwork(_ image: UIImage?) {
         artwork = image.map { img in MPMediaItemArtwork(boundsSize: img.size) { _ in img } }
+        artworkImage = image
+        thumbnail = image.flatMap(NowPlayingCenter.thumbnailJPEG)
         publish()
     }
 
+    /// The phone's volume, as shown by the Live Activity's volume bars.
+    func setVolume(_ v: Float) {
+        volume = v
+        pushLive()
+    }
+
+    /// True while the Live Activity shows the card. Then Apple's widget (MPNowPlayingInfoCenter) is left empty.
+    private var liveShowing: Bool {
+        if #available(iOS 16.2, *), let l = live as? NowPlayingLiveActivity { return l.isActive }
+        return false
+    }
+
+    /// Starts, updates or ends the Live Activity from the current state. Nil content (or no session) ends it.
+    private func pushLive() {
+        guard #available(iOS 16.2, *), let l = live as? NowPlayingLiveActivity else { return }
+        guard onCommand != nil, let i = current, i.state != .stopped else {
+            l.sync(nil, macName: macName)
+            return
+        }
+        l.sync(NowPlayingContent.make(i, startDate: startDate, volume: volume, thumbnail: thumbnail), macName: macName)
+    }
+
     private func publish() {
+        pushLive()
         guard onCommand != nil, let i = current, i.state != .stopped else {
             info.nowPlayingInfo = nil
             info.playbackState = .stopped
             return
         }
+        info.playbackState = i.state == .playing ? .playing : .paused
+        if liveShowing {
+            info.nowPlayingInfo = nil
+            return
+        }
+        // Fallback (no Live Activity: disabled by the user, or iOS 16.0/16.1): Apple's widget as before.
         var d: [String: Any] = [
             MPMediaItemPropertyTitle: i.title,
             MPMediaItemPropertyArtist: i.artist,
@@ -85,7 +131,22 @@ final class NowPlayingCenter {
         }
         if let a = artwork { d[MPMediaItemPropertyArtwork] = a }
         info.nowPlayingInfo = d
-        info.playbackState = i.state == .playing ? .playing : .paused
+    }
+
+    /// A 60 x 60 JPEG of the cover, within NowPlayingContent.maxThumbnailBytes (nil when it cannot fit).
+    static func thumbnailJPEG(_ image: UIImage) -> Data? {
+        let side: CGFloat = 60
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let small = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+        }
+        for quality in [0.6, 0.4, 0.25] as [CGFloat] {
+            if let d = small.jpegData(compressionQuality: quality), d.count <= NowPlayingContent.maxThumbnailBytes {
+                return d
+            }
+        }
+        return nil
     }
 }
 
@@ -122,8 +183,12 @@ struct NowPlayingCard: View {
                 }
                 progress(playing: playing)
                 transport(playing: playing)
+                if NowPlayingButtons.showsAccessibilityHint(generic: info.source == .generic, controls: info.controls) {
+                    Text("Allow Accessibility on the Mac to control playback")
+                        .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                }
             }
-            volumeRow
+            if !NowPlayingButtons.volume(info.controls).isEmpty { volumeRow }
         }
         .padding(16)
         .frame(maxWidth: .infinity)
@@ -200,21 +265,30 @@ struct NowPlayingCard: View {
         }
     }
 
+    /// Only the buttons whose control bit the Mac sent (see NowPlayingButtons).
     private func transport(playing: Bool) -> some View {
         HStack(spacing: 36) {
-            Button { onCommand(.previous) } label: {
-                Image(systemName: "backward.end.fill").font(.system(size: 30))
-            }
-            Button { onCommand(.toggle) } label: {
-                Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 60))
-            }
-            Button { onCommand(.next) } label: {
-                Image(systemName: "forward.end.fill").font(.system(size: 30))
-            }
+            ForEach(NowPlayingButtons.transport(info.controls), id: \.self) { b in transportButton(b, playing: playing) }
         }
         .buttonStyle(.borderless)
         .foregroundColor(.primary)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func transportButton(_ b: LockScreenButton, playing: Bool) -> some View {
+        switch b {
+        case .previous:
+            Button { onCommand(.previous) } label: { Image(systemName: "backward.end.fill").font(.system(size: 30)) }
+        case .playPause:
+            Button { onCommand(.toggle) } label: {
+                Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 60))
+            }
+        case .next:
+            Button { onCommand(.next) } label: { Image(systemName: "forward.end.fill").font(.system(size: 30)) }
+        case .volumeDown, .volumeUp:
+            EmptyView()
+        }
     }
 
     private var volumeRow: some View {
